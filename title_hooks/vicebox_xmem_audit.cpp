@@ -10,7 +10,7 @@
 namespace vicebox_hooks {
 namespace {
 
-// Opt-in diagnostic probe on target title buddy_free (RVA 0x221B7D0) and
+// Opt-in diagnostic probe on Americas v1.0.2.1 buddy_free (RVA 0x221B7D0) and
 // ref/unref helpers (0x931E0 / 0xE8890), gated on PC_COMPAT_XMEM_AUDIT_BUDDY_FREE=1.
 constexpr uint32_t kXMemOpBuddyFree = 9u;
 

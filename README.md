@@ -1,21 +1,33 @@
 # vicebox
 
-Title-specific runtime hooks, declarative runner configuration, WPF launcher GUI, and offline shader transcoder built on top of [boxpcxs](https://github.com/Tiny-Lane/boxpcxs) and [boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner).
+Title-specific runtime hooks, declarative runner configuration, WPF launcher GUI, and offline shader transcoder for **Americas** (`game_scarlett_master.exe` v1.0.2.1, Xbox Series X|S / Scarlett) built on top of [boxpcxs](https://github.com/Tiny-Lane/boxpcxs) and [boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner).
 
-The original title directory is treated as strictly read-only: launching delegates to `boxpcxs-runner/mapped/launch_mapped.ps1` via `runner-manifest.json`, staging symlinks onto `G:` and applying fingerprint-verified in-memory patches without modifying files on disk.
+The original title directory (`game_scarlett_master.exe` v1.0.2.1, `layout_*_xs.xml`, `*.rpf`, `*.ttpf`) is treated as strictly read-only: launching delegates to `boxpcxs-runner/mapped/launch_mapped.ps1` via `runner-manifest.json`, staging symlinks onto `G:` and applying PE/SHA-256 fingerprint-verified in-memory patches without modifying files on disk. This repository contains no game assets or copyrighted binaries.
 
 ## Repository Layout
 
 | Directory / File | Output / Role |
 | --- | --- |
-| `runner-manifest.json` | Declarative launch, mapped-package, preset (`raw_views_candidate`, `raw_views_precise_direct_heap`), and passive playtest configuration consumed by `boxpcxs-runner` |
-| `title_hooks/` | `vicebox_title_hooks.dll` implementing `BoxPcXsTitleHooksV1` (CPU ISA hot-patches, FSR/RT-pool hooks, streaming-page globals, display memory reservation, opt-in XMem audit probe) |
+| `runner-manifest.json` | Declarative Americas v1.0.2.1 launch, mapped-package, preset (`raw_views_candidate`, `raw_views_precise_direct_heap`), and passive playtest configuration consumed by `boxpcxs-runner` |
+| `title_hooks/` | `vicebox_title_hooks.dll` implementing `BoxPcXsTitleHooksV1` for `game_scarlett_master.exe` v1.0.2.1 (CPU ISA hot-patches, FSR/RT-pool hooks, streaming-page globals, display memory reservation, opt-in XMem audit probe) |
 | `config/` | Runtime settings template (`pc_compat_settings.ini`) and input scenario schedules (`scenarios/opening_and_gameplay.json`) |
 | `launcher_gui/` | WPF (.NET 9) launcher and settings editor (`PcCompatLauncher.exe`), invoking `boxpcxs-runner` with `runner-manifest.json` |
 | `tools/Resolve-BoxPcXsRoot.ps1` | Resolves generic compatibility layer root (`$env:BOXPCXS_ROOT` -> `..\boxpcxs`) |
 | `tools/Resolve-BoxPcXsRunnerRoot.ps1` | Resolves generic runner framework root (`$env:BOXPCXS_RUNNER_ROOT` -> `..\boxpcxs-runner`) |
 | `tools/shader_cache_transcoder/` | Standalone offline Rust shader transcoder emitting neutral `PCSHPK01` (`*.pcshp`) caches (GPL-3.0 isolated, never linked by C++ runtime) |
 | `docs/` | Title-specific documentation ([docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md)) |
+
+## Expected Workspace Layout
+
+By default, `runner-manifest.json` expects `vicebox`, `boxpcxs`, and `boxpcxs-runner` checked out as siblings under `<title_root>/project/` (or set `$env:BOXPCXS_ROOT` / `$env:BOXPCXS_RUNNER_ROOT` and override `mapped.game_root`):
+
+```text
+<title_root>/                  # Read-only Americas v1.0.2.1 directory (game_scarlett_master.exe, shaders.rpf, layout_*_xs.xml, ...)
+  project/
+    boxpcxs/                   # Generic Scarlett -> Windows x64 compatibility DLLs + boxpcxs-host.exe
+    boxpcxs-runner/            # Generic mapped launcher, diag, playtest, and PSO precompiler
+    vicebox/                   # This repository
+```
 
 ## Build
 
@@ -62,7 +74,7 @@ Root C++, C#, and PowerShell components in this repository are licensed under [A
 
 ## Further Documentation
 
-- [docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md) -- title hook inventory and ABI contract
+- [docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md) -- Americas v1.0.2.1 hook inventory and ABI contract
 - [tools/shader_cache_transcoder/README.md](tools/shader_cache_transcoder/README.md) -- offline `PCSHPK01` shader pack format and build
 
 ## Companion Repositories

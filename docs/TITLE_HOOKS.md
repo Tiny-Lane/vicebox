@@ -1,6 +1,6 @@
-# Title Hooks (`vicebox_title_hooks.dll`)
+# Americas v1.0.2.1 Title Hooks (`vicebox_title_hooks.dll`)
 
-`title_hooks\` builds a small standalone DLL exporting `BoxPcXsGetTitleHooksV1` conforming to `boxpcxs/common/title_hooks_abi.h` (`kBoxPcXsTitleHooksAbiVersion = 1`). All title-specific RVAs and binary fingerprints for the target `game_scarlett_master.exe` build live here rather than inside `boxpcxs`.
+`title_hooks\` builds a small standalone DLL exporting `BoxPcXsGetTitleHooksV1` conforming to `boxpcxs/common/title_hooks_abi.h` (`kBoxPcXsTitleHooksAbiVersion = 1`). All title-specific RVAs and binary fingerprints for Americas `game_scarlett_master.exe` v1.0.2.1 (PE timestamp `0x6AF783D4`, `SizeOfImage` `0x0B06D000`) live here rather than inside `boxpcxs`.
 
 ## Activation Lifecycle
 
@@ -9,7 +9,7 @@
 3. `xmem.dll` invokes `installCpuIsaPatches` and `installXMemProbes`, and registers the `ffx` hook table via `amd_fidelityfx_loader_xbox.dll!PcCompatFfxRegisterTitleHooks` when loaded; `d3d12_xs.dll` queries `queryStreamingPageGlobals` for streaming-page classification.
 4. Hooks resolve the active title image through `boxpcxs/common/runtime_context.h` (supporting both standalone and `boxpcxs-host.exe` launches) and validate PE bounds and SHA-256 / byte fingerprints before modifying executable pages, failing closed on mismatched builds.
 
-## Implemented Hooks
+## Implemented Hooks (Build 1.0.2.1)
 
 | Source File | Target RVAs | Purpose |
 | --- | --- | --- |

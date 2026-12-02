@@ -10,7 +10,7 @@
 namespace vicebox_hooks {
 namespace {
 
-// Verified read-only against the target Scarlett executable (game_scarlett_master.exe):
+// Verified read-only against Americas v1.0.2.1 (game_scarlett_master.exe):
 constexpr uint32_t kRvaIsXboxSeriesS           = 0x00075140u;
 constexpr uint32_t kRvaGetDefaultUpscalerMode  = 0x007E93F0u;
 constexpr uint32_t kRvaAllocRtPoolBackingPages = 0x01D488A0u;

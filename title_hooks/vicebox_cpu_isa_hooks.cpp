@@ -7,7 +7,7 @@
 namespace vicebox_hooks {
 namespace {
 
-// Verified static hot-patch descriptors for the target Scarlett executable (game_scarlett_master.exe).
+// Verified static hot-patch descriptors for Americas v1.0.2.1 (game_scarlett_master.exe).
 // All patches are guarded by exact SHA-256 or 24-byte relocation-free context windows.
 
 constexpr uint64_t kClzeroTargetRva      = 0x4E8AA10ULL;

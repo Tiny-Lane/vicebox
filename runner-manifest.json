@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "name": "ViceBox Mapped Title",
+  "name": "Americas (v1.0.2.1)",
   "kind": "mapped_title",
   "runtime": {
     "default_runtime_bin": "../boxpcxs/bin"
@@ -33,7 +33,7 @@
     "work_override_root": "runner/build",
     "report_dir": "runner/build",
     "play_sessions_dir": "runner/build/play_sessions",
-    "session_prefix": "vicebox",
+    "session_prefix": "americas",
     "timeout_ms": 15000,
     "playable_timeout_ms": 600000,
     "required_playable_dlls": [
@@ -82,6 +82,7 @@
   "passive": {
     "scenario": "config/scenarios/opening_and_gameplay.json",
     "window_class": "sgaWindowClass",
+    "window_title": "Americas",
     "duration_seconds": 210,
     "default_console_profile": "XSS",
     "default_upscaler_mode": "Off"
