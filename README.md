@@ -1,0 +1,73 @@
+# vicebox
+
+Title-specific runtime hooks, declarative runner configuration, WPF launcher GUI, and offline shader transcoder built on top of [boxpcxs](https://github.com/Tiny-Lane/boxpcxs) and [boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner).
+
+The original title directory is treated as strictly read-only: launching delegates to `boxpcxs-runner/mapped/launch_mapped.ps1` via `runner-manifest.json`, staging symlinks onto `G:` and applying fingerprint-verified in-memory patches without modifying files on disk.
+
+## Repository Layout
+
+| Directory / File | Output / Role |
+| --- | --- |
+| `runner-manifest.json` | Declarative launch, mapped-package, preset (`raw_views_candidate`, `raw_views_precise_direct_heap`), and passive playtest configuration consumed by `boxpcxs-runner` |
+| `title_hooks/` | `vicebox_title_hooks.dll` implementing `BoxPcXsTitleHooksV1` (CPU ISA hot-patches, FSR/RT-pool hooks, streaming-page globals, display memory reservation, opt-in XMem audit probe) |
+| `config/` | Runtime settings template (`pc_compat_settings.ini`) and input scenario schedules (`scenarios/opening_and_gameplay.json`) |
+| `launcher_gui/` | WPF (.NET 9) launcher and settings editor (`PcCompatLauncher.exe`), invoking `boxpcxs-runner` with `runner-manifest.json` |
+| `tools/Resolve-BoxPcXsRoot.ps1` | Resolves generic compatibility layer root (`$env:BOXPCXS_ROOT` -> `..\boxpcxs`) |
+| `tools/Resolve-BoxPcXsRunnerRoot.ps1` | Resolves generic runner framework root (`$env:BOXPCXS_RUNNER_ROOT` -> `..\boxpcxs-runner`) |
+| `tools/shader_cache_transcoder/` | Standalone offline Rust shader transcoder emitting neutral `PCSHPK01` (`*.pcshp`) caches (GPL-3.0 isolated, never linked by C++ runtime) |
+| `docs/` | Title-specific documentation ([docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md)) |
+
+## Build
+
+Requires PowerShell 7 (`pwsh`), Visual Studio x64 C++20 toolchain, Ninja, .NET 9 SDK (for `launcher_gui`), and sibling `boxpcxs` + `boxpcxs-runner` checkouts (or `$env:BOXPCXS_ROOT` / `$env:BOXPCXS_RUNNER_ROOT`).
+
+```powershell
+# Build vicebox_title_hooks.dll, boxpcxs-runner diag/launch_diag.exe, and PcCompatLauncher.exe
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Jobs 6
+
+# Skip WPF launcher
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Jobs 6
+```
+
+## Launch, Playtest & Prewarm (via `boxpcxs-runner`)
+
+All mapped launch, diagnostic capture, passive playtest, telemetry reporting, and offline PSO prewarming live in `../boxpcxs-runner` and are driven directly by `./runner-manifest.json`:
+
+```powershell
+# One-click playable launch (NoDebugger + NoDebugLayer + NoTrace + KB/Mouse pass-through)
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action play
+
+# Direct diagnostic / hosted launch
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action launch -NativeHost -TimeoutSeconds 150
+
+# Automated playtest via boxpcxs-host.exe
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action test -NativeHost -Duration 150
+
+# XSS Raw Views + precise direct-heap candidate regression preset
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action test -ConsoleProfile XSS -UpscalerMode Off -Preset raw_views_precise_direct_heap -Duration 150
+
+# Read-only analysis of an existing verification directory
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action analyze -AnalyzeDir .\runner\build\<verify_dir>
+
+# Offline Compute / Graphics PSO prewarming
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-KnownCompute', '-StaticOnly', '-Processes', '4', '-Jobs', '2', '-BatchSize', '40')
+pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-Graphics', '-Processes', '6', '-BatchSize', '12')
+```
+
+To configure Gaming Services local-provider override for standalone tests, run `..\boxpcxs\tools\Setup-LocalGamingServices.ps1`.
+
+## Licensing
+
+Root C++, C#, and PowerShell components in this repository are licensed under [Apache-2.0](LICENSE). `tools/shader_cache_transcoder/` is an isolated offline CLI tool licensed separately under [GPL-3.0-or-later](tools/shader_cache_transcoder/LICENSE); see [NOTICE](NOTICE) for full multi-license boundaries.
+
+## Further Documentation
+
+- [docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md) -- title hook inventory and ABI contract
+- [tools/shader_cache_transcoder/README.md](tools/shader_cache_transcoder/README.md) -- offline `PCSHPK01` shader pack format and build
+
+## Companion Repositories
+
+- [Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs) -- generic C++20 Xbox Series X|S (Scarlett / GDKX) to Windows x64 runtime compatibility layer
+- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
+- [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- deterministic Windows/Xbox Scarlett 3D voxel workload and stress benchmark
+- [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`

@@ -1,0 +1,376 @@
+<Window x:Class="PcCompatLauncher.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ViceBox Launcher"
+        Width="820"
+        Height="700"
+        MinWidth="740"
+        MinHeight="580"
+        WindowStartupLocation="CenterScreen">
+
+    <Grid Margin="20,16,20,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Grid.Row="0" Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <TextBlock Grid.Column="0"
+                       Text="ViceBox"
+                       FontSize="22"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center"/>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Border CornerRadius="4"
+                        Padding="10,4"
+                        BorderThickness="1"
+                        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                    <TextBlock Text="{Binding StatusText}"
+                               FontSize="12"
+                               FontWeight="Medium"/>
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- Settings Tabs -->
+        <TabControl Grid.Row="1" Margin="0,0,0,12">
+            <!-- Display & Profile -->
+            <TabItem Header="Display &amp; Profile">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="4,14,12,8">
+                    <Grid IsEnabled="{Binding CanEditSettings}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="210"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Console Profile" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <ComboBox Grid.Row="0" Grid.Column="1"
+                                  ItemsSource="{Binding ConsoleProfileOptions}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding ConsoleProfile}"
+                                  Width="260"
+                                  HorizontalAlignment="Left"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Upscaler Mode" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <ComboBox Grid.Row="1" Grid.Column="1"
+                                  ItemsSource="{Binding UpscalerModeOptions}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding UpscalerMode}"
+                                  Width="260"
+                                  HorizontalAlignment="Left"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Upscaler Quality" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <ComboBox Grid.Row="2" Grid.Column="1"
+                                  ItemsSource="{Binding UpscalerQualityOptions}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding UpscalerQuality}"
+                                  Width="260"
+                                  HorizontalAlignment="Left"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Resolution Scale" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <Grid Grid.Row="3" Grid.Column="1" Width="340" HorizontalAlignment="Left" Margin="0,0,0,14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="96"/>
+                            </Grid.ColumnDefinitions>
+                            <Slider Grid.Column="0"
+                                    Minimum="0.33"
+                                    Maximum="1.00"
+                                    TickFrequency="0.01"
+                                    SmallChange="0.01"
+                                    LargeChange="0.05"
+                                    IsSnapToTickEnabled="True"
+                                    Value="{Binding ResolutionScale}"
+                                    VerticalAlignment="Center"/>
+                            <TextBlock Grid.Column="1"
+                                       Text="{Binding ResolutionScaleDisplay}"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Text="FSR Sharpness" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <Grid Grid.Row="4" Grid.Column="1" Width="320" HorizontalAlignment="Left" Margin="0,0,0,14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="48"/>
+                            </Grid.ColumnDefinitions>
+                            <Slider Grid.Column="0"
+                                    Minimum="0"
+                                    Maximum="1"
+                                    TickFrequency="0.05"
+                                    SmallChange="0.05"
+                                    LargeChange="0.10"
+                                    IsSnapToTickEnabled="True"
+                                    Value="{Binding FsrSharpness}"
+                                    VerticalAlignment="Center"/>
+                            <TextBlock Grid.Column="1"
+                                       Text="{Binding FsrSharpnessDisplay}"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <TextBlock Grid.Row="5" Grid.Column="0" Text="F1 HUD Overlay" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="5" Grid.Column="1"
+                                  IsChecked="{Binding OverlayEnabled}"
+                                  Content="Enabled"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="6" Grid.Column="0" Text="VSync" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                        <CheckBox Grid.Row="6" Grid.Column="1"
+                                  IsChecked="{Binding VSyncEnabled}"
+                                  Content="{Binding VSyncLabel}"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,6"/>
+                    </Grid>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Performance & Cache -->
+            <TabItem Header="Performance &amp; Cache">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="4,14,12,8">
+                    <Grid IsEnabled="{Binding CanEditSettings}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="210"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Translated Shader Pack" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <Grid Grid.Row="0" Grid.Column="1" Margin="0,0,0,14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding TranslatedShaderPack, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                            <Button Grid.Column="1" Content="Browse..." Command="{Binding BrowseShaderPackCommand}" MinWidth="84"/>
+                        </Grid>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="PSO Cache Directory" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,0,14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding PsoCacheDir, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                            <Button Grid.Column="1" Content="Browse..." Command="{Binding BrowsePsoCacheCommand}" MinWidth="84"/>
+                        </Grid>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="GPU Upload Heap / ReBAR" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="2" Grid.Column="1"
+                                  IsChecked="{Binding GpuUploadHeap}"
+                                  Content="Enabled"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="3" Grid.Column="0" Text="In-Place Heap" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <ComboBox Grid.Row="3" Grid.Column="1"
+                                  ItemsSource="{Binding InPlaceHeapOptions}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding InPlaceHeap}"
+                                  Width="260"
+                                  HorizontalAlignment="Left"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Shader Prewarm" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="4" Grid.Column="1"
+                                  IsChecked="{Binding ShaderPrewarm}"
+                                  Content="Precompile before launch"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="5" Grid.Column="0" Text="Lazy Translated PSO" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                        <CheckBox Grid.Row="5" Grid.Column="1"
+                                  IsChecked="{Binding LazyTranslatedPso}"
+                                  Content="Async on cold miss"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,6"/>
+                    </Grid>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Diagnostics -->
+            <TabItem Header="Diagnostics">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="4,14,12,8">
+                    <Grid IsEnabled="{Binding CanEditSettings}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="210"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Launch Mode" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="0" Grid.Column="1"
+                                  IsChecked="{Binding NoDebugger}"
+                                  Content="No Debugger"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="D3D12 Debug Layer" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="1" Grid.Column="1"
+                                  IsChecked="{Binding DebugLayer}"
+                                  Content="Enabled"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Trace Log" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="2" Grid.Column="1"
+                                  IsChecked="{Binding TraceLog}"
+                                  Content="Enabled"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Run Timeout" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <ComboBox Grid.Row="3" Grid.Column="1"
+                                  ItemsSource="{Binding RunTimeoutOptions}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding RunTimeout}"
+                                  Width="260"
+                                  HorizontalAlignment="Left"
+                                  Margin="0,0,0,14"/>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Text="GameInput Script" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                        <TextBox Grid.Row="4" Grid.Column="1"
+                                 Text="{Binding GameInputScript, UpdateSourceTrigger=PropertyChanged}"
+                                 Margin="0,0,0,6"/>
+                    </Grid>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <!-- Shader Precompilation Progress -->
+        <Border Grid.Row="2"
+                Margin="0,0,0,10"
+                Padding="10,8"
+                CornerRadius="4"
+                BorderThickness="1"
+                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+            <Border.Style>
+                <Style TargetType="Border">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsPrecompileBarVisible}" Value="True">
+                            <Setter Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+            <StackPanel>
+                <TextBlock Text="{Binding PrecompileStatusText}"
+                           FontSize="12"
+                           Margin="0,0,0,6"/>
+                <ProgressBar Height="8"
+                             Minimum="0"
+                             Maximum="100"
+                             Value="{Binding PrecompileProgressPercent, Mode=OneWay}"
+                             IsIndeterminate="{Binding IsPrecompileIndeterminate}"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Collapsible Console Log -->
+        <Expander Grid.Row="3"
+                  Header="Console Output"
+                  IsExpanded="{Binding IsConsoleExpanded}"
+                  Margin="0,0,0,12">
+            <Grid Margin="0,8,0,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="160"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBox Grid.Row="0"
+                         Text="{Binding ConsoleOutput, Mode=OneWay}"
+                         IsReadOnly="True"
+                         AcceptsReturn="True"
+                         FontFamily="Cascadia Mono, Consolas, Courier New"
+                         FontSize="12"
+                         VerticalScrollBarVisibility="Auto"
+                         HorizontalScrollBarVisibility="Auto"
+                         TextWrapping="NoWrap"
+                         TextChanged="OnConsoleTextChanged"/>
+                <Button Grid.Row="1"
+                        Content="Clear"
+                        Command="{Binding ClearConsoleCommand}"
+                        HorizontalAlignment="Right"
+                        Margin="0,6,0,0"
+                        MinWidth="72"/>
+            </Grid>
+        </Expander>
+
+        <!-- Action Bar -->
+        <Grid Grid.Row="4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                <Button Content="Launch Game"
+                        Command="{Binding LaunchCommand}"
+                        Style="{DynamicResource AccentButtonStyle}"
+                        MinWidth="112"
+                        Margin="0,0,8,0"/>
+                <Button Content="Precompile Shaders"
+                        Command="{Binding PrecompileCommand}"
+                        MinWidth="142"
+                        Margin="0,0,8,0"/>
+                <Button Content="Stop"
+                        Command="{Binding StopCommand}"
+                        MinWidth="84"/>
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                <Button Content="Save Settings"
+                        Command="{Binding SaveSettingsCommand}"
+                        Margin="0,0,8,0"/>
+                <Button Content="Open Logs Folder"
+                        Command="{Binding OpenLogsFolderCommand}"
+                        Margin="0,0,8,0"/>
+                <Button Content="Open INI"
+                        Command="{Binding OpenIniCommand}"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

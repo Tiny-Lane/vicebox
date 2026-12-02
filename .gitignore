@@ -1,0 +1,38 @@
+# Python interpreter cache
+__pycache__/
+*.py[cod]
+
+# Build, staging, and runtime directories
+build/
+bin/
+obj/
+dist/
+target/
+cache/
+**/build/
+**/bin/
+**/obj/
+**/target/
+runner/work/
+
+# Compiled binaries, shader/PSO caches, and logs
+*.obj
+*.pdb
+*.exp
+*.ilk
+*.exe
+*.dll
+*.lib
+*.psolib
+*.pcshp
+*.rsp
+*.log
+*.tmp
+*.png
+*.bmp
+build.ninja
+.ninja_deps
+.ninja_log
+.msvc_deps_prefix.*
+*_exports.txt
+*_imports.txt

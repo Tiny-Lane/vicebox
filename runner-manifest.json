@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "name": "ViceBox Mapped Title",
+  "kind": "mapped_title",
+  "runtime": {
+    "default_runtime_bin": "../boxpcxs/bin"
+  },
+  "defaults": {
+    "console_profile": "XSS",
+    "out_root": "runner/build"
+  },
+  "mapped": {
+    "game_root": "../..",
+    "layout_glob": "layout_*_xs.xml",
+    "target_exe": "game_scarlett_master.exe",
+    "extra_entries": [
+      "appxmanifest.xml",
+      "microsoft_gameconfig.bin",
+      "Catalog000.bin"
+    ],
+    "archive_extensions": [
+      ".rpf",
+      ".ttpf"
+    ],
+    "subst_drive": "G:",
+    "package_id": "VICEBOX_BASE_PKG",
+    "title_hooks_dll": "title_hooks/build/vicebox_title_hooks.dll",
+    "config_ini": "config/pc_compat_settings.ini",
+    "default_shader_pack": "cache/translated_shaders_rtx4070/shaders_rtx4070.pcshp",
+    "fallback_shader_pack_name": "shaders_rtx4070.pcshp",
+    "default_pso_cache_dir": "cache/translated_shaders_rtx4070",
+    "work_dir": "runner/work",
+    "work_override_root": "runner/build",
+    "report_dir": "runner/build",
+    "play_sessions_dir": "runner/build/play_sessions",
+    "session_prefix": "vicebox",
+    "timeout_ms": 15000,
+    "playable_timeout_ms": 600000,
+    "required_playable_dlls": [
+      "GameInput.dll",
+      "d3d12_xs.dll",
+      "xmem.dll",
+      "AcpHal.dll",
+      "xapu.dll",
+      "chad.dll",
+      "XCRDAPI.dll",
+      "xg_xs.dll"
+    ],
+    "default_env": {
+      "PC_COMPAT_XCRDAPI_BCPACK_DECODE": "1",
+      "PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK": "1"
+    },
+    "presets": {
+      "raw_views_candidate": {
+        "require_console_profile": "XSS",
+        "require_upscaler_mode": "Off",
+        "lock_upscaler_off": true,
+        "shader_pack": "runner/build/shader_candidate_mesh71_rawviews/shaders_rtx4070.pcshp",
+        "pso_cache_dir": "runner/build/shader_candidate_mesh71_rawviews",
+        "pack_abi_check": {
+          "magic": "PCSHPK01",
+          "version": 1,
+          "view_heap_limit": 499999,
+          "raw_views_base": 500000
+        }
+      },
+      "raw_views_precise_direct_heap": {
+        "require_console_profile": "XSS",
+        "require_upscaler_mode": "Off",
+        "lock_upscaler_off": true,
+        "shader_pack": "runner/build/shader_candidate_precise_direct_heap_v3/shaders_rtx4070.pcshp",
+        "pso_cache_dir": "runner/build/shader_candidate_mesh71_rawviews",
+        "pack_abi_check": {
+          "magic": "PCSHPK01",
+          "version": 1,
+          "view_heap_limit": 499999,
+          "raw_views_base": 500000
+        }
+      }
+    }
+  },
+  "passive": {
+    "scenario": "config/scenarios/opening_and_gameplay.json",
+    "window_class": "sgaWindowClass",
+    "duration_seconds": 210,
+    "default_console_profile": "XSS",
+    "default_upscaler_mode": "Off"
+  }
+}

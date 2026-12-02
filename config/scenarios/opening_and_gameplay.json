@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "name": "opening_and_gameplay",
+  "description": "Unattended multi-stage playtest covering boot, setup/UI navigation, undisturbed opening 3D cutscene settle (~35s hold-off before gentle non-skip nudges and ~45s controlled advance), and extended 3D gameplay exploration (walk, strafe, 360 camera pan, sprint, vehicle/interact, driving combos, and brief pause menu check).",
+  "initial_script": "28000:A:250:4500:8",
+  "extended_flow_delay_sec": 48,
+  "segment_split_sec": 60,
+  "phases": {
+    "ui_menu": {
+      "loop": true,
+      "steps": [
+        {
+          "stage": "ui_confirm",
+          "delay_sec": 4,
+          "command": "HOLD",
+          "duration_ms": 250,
+          "tokens": "A",
+          "gap_sec": 0.5,
+          "note": "Advance setup/menu prompts with A"
+        }
+      ]
+    },
+    "3d_cutscene": {
+      "loop": false,
+      "steps": [
+        {
+          "stage": "cutscene_settle_clear",
+          "delay_sec": 0,
+          "command": "CLEAR",
+          "duration_ms": 0,
+          "tokens": "",
+          "gap_sec": 0,
+          "note": "Clear any residual UI button press on entering 3D cutscene so opening scene and streaming settle undisturbed"
+        },
+        {
+          "stage": "cutscene_camera_nudge",
+          "delay_sec": 36,
+          "command": "HOLD",
+          "duration_ms": 800,
+          "tokens": "RX=0.35",
+          "gap_sec": 0.7,
+          "note": "Gentle non-skip camera stick nudge after ~35s opening settle (no A button)"
+        },
+        {
+          "stage": "cutscene_stick_nudge",
+          "delay_sec": 1,
+          "command": "HOLD",
+          "duration_ms": 600,
+          "tokens": "LY=0.35",
+          "gap_sec": 0.5,
+          "note": "Gentle non-skip left-stick nudge to probe active control without triggering skip prompt"
+        },
+        {
+          "stage": "cutscene_controlled_advance",
+          "delay_sec": 6,
+          "command": "HOLD",
+          "duration_ms": 250,
+          "tokens": "A",
+          "gap_sec": 1.5,
+          "note": "Single controlled A advance after ~45s settle to transition cleanly into active gameplay"
+        }
+      ]
+    },
+    "3d_extended_flow": {
+      "loop": true,
+      "steps": [
+        {
+          "stage": "walk_forward",
+          "delay_sec": 0.5,
+          "command": "HOLD",
+          "duration_ms": 2500,
+          "tokens": "LUP",
+          "gap_sec": 0.4,
+          "note": "Walk forward on foot"
+        },
+        {
+          "stage": "strafe_and_diagonal",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 1200,
+          "tokens": "LLEFT",
+          "gap_sec": 0.3,
+          "note": "Strafe left"
+        },
+        {
+          "stage": "strafe_and_diagonal",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 1200,
+          "tokens": "LRIGHT",
+          "gap_sec": 0.3,
+          "note": "Strafe right"
+        },
+        {
+          "stage": "strafe_and_diagonal",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 1500,
+          "tokens": "LX=0.6+LY=0.8",
+          "gap_sec": 0.4,
+          "note": "Diagonal analog walk"
+        },
+        {
+          "stage": "camera_pan_360",
+          "delay_sec": 0.2,
+          "command": "HOLD",
+          "duration_ms": 3000,
+          "tokens": "RX=0.85",
+          "gap_sec": 0.3,
+          "note": "Pan camera right ~360 deg"
+        },
+        {
+          "stage": "camera_pan_360",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 2000,
+          "tokens": "RX=-0.85",
+          "gap_sec": 0.3,
+          "note": "Pan camera left"
+        },
+        {
+          "stage": "camera_pan_360",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 900,
+          "tokens": "RY=0.5",
+          "gap_sec": 0.2,
+          "note": "Tilt camera up"
+        },
+        {
+          "stage": "camera_pan_360",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 900,
+          "tokens": "RY=-0.5",
+          "gap_sec": 0.4,
+          "note": "Tilt camera down"
+        },
+        {
+          "stage": "sprint_burst",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 2200,
+          "tokens": "LUP+A",
+          "gap_sec": 0.5,
+          "note": "Sprint forward combo (LUP+A)"
+        },
+        {
+          "stage": "interact_and_actions",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 300,
+          "tokens": "Y",
+          "gap_sec": 0.8,
+          "note": "Interact / enter vehicle (Y)"
+        },
+        {
+          "stage": "interact_and_actions",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 300,
+          "tokens": "RB",
+          "gap_sec": 0.5,
+          "note": "Cover / shoulder action (RB)"
+        },
+        {
+          "stage": "interact_and_actions",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 700,
+          "tokens": "RT",
+          "gap_sec": 0.4,
+          "note": "Accelerate / fire trigger (RT)"
+        },
+        {
+          "stage": "drive_and_aim_combos",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 1400,
+          "tokens": "RT+LLEFT",
+          "gap_sec": 0.3,
+          "note": "Drive + steer left (RT+LLEFT)"
+        },
+        {
+          "stage": "drive_and_aim_combos",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 1400,
+          "tokens": "RT+LRIGHT",
+          "gap_sec": 0.4,
+          "note": "Drive + steer right (RT+LRIGHT)"
+        },
+        {
+          "stage": "drive_and_aim_combos",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 600,
+          "tokens": "LT+RT",
+          "gap_sec": 0.5,
+          "note": "Aim + trigger combo (LT+RT)"
+        },
+        {
+          "stage": "move_and_orbit",
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 2200,
+          "tokens": "LUP+RX=0.35",
+          "gap_sec": 0.5,
+          "note": "Walk forward while smoothly panning camera"
+        },
+        {
+          "stage": "pause_menu_check",
+          "enabled": true,
+          "delay_sec": 0.2,
+          "command": "HOLD",
+          "duration_ms": 250,
+          "tokens": "MENU",
+          "gap_sec": 2.2,
+          "note": "Brief pause menu open check"
+        },
+        {
+          "stage": "pause_menu_check",
+          "enabled": true,
+          "delay_sec": 0,
+          "command": "HOLD",
+          "duration_ms": 250,
+          "tokens": "B",
+          "gap_sec": 1,
+          "note": "Resume from pause menu"
+        },
+        {
+          "stage": "advance_prompts",
+          "delay_sec": 0.3,
+          "command": "HOLD",
+          "duration_ms": 250,
+          "tokens": "A",
+          "gap_sec": 0.8,
+          "note": "Controlled prompt confirm once per gameplay cycle"
+        },
+        {
+          "stage": "cycle_release",
+          "delay_sec": 0,
+          "command": "CLEAR",
+          "duration_ms": 0,
+          "tokens": "",
+          "gap_sec": 1.5,
+          "note": "Release live override before next gameplay loop cycle"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,3 @@
+LIBRARY vicebox_title_hooks
+EXPORTS
+    BoxPcXsGetTitleHooksV1
