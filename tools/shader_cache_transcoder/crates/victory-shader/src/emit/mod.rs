@@ -85,6 +85,7 @@
 
 mod bitcode;
 mod container;
+mod fold;
 #[cfg(test)]
 mod direct_heap_tests;
 #[cfg(test)]
@@ -734,6 +735,24 @@ fn emit_any(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let first = emit_any_inner(c, native, p, st, io, res);
+    if matches!(&first, Err(ShaderError::Unsupported { .. })) {
+        let relaxed = lower::without_strict_joins(|| emit_any_inner(c, native, p, st, io, res));
+        if relaxed.is_ok() {
+            return relaxed;
+        }
+    }
+    first
+}
+
+fn emit_any_inner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     let r = emit_forms(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that no form above gives
     // the host (it still asks for 64-lane waves, or does not translate), OR a BVH program
@@ -833,6 +852,60 @@ fn emit_forms(
     // soldsawn's `ir::without_pops_wait`, not ported.)
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // Compute programs with LDS accesses, group barriers (`s_barrier`), or
+    // `EXEC = -1` widening require wave-wide lane-mask branches so divergent
+    // lanes never race on LDS, strip barrier group-sync (`fence_only`), or drop
+    // lanes before `EXEC` is widened back (`VICTORY_WAVE_FOLDED=0` disables).
+    if fold::enabled() && native.stage == HwStage::Cs {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let has_bvh = lower::ray_query::hw_rt()
+            && p.blocks
+                .iter()
+                .any(|blk| blk.insts.iter().any(|i| i.name().starts_with("image_bvh")));
+        if !native.wave64 {
+            let req = fold::wave32_required_wide(p, st);
+            if !req.is_empty() && !req.is_subset(&st.wide) {
+                if let Ok(st_wide) = fold::structure_wave32_wide_fixpoint(p, &req)
+                    && let Ok(res_wide) = resource::track(p, &native.layout, native.stage, Some(&st_wide))
+                {
+                    let again = emit_program_plain(c, native, p, &st_wide, io, &res_wide);
+                    if why {
+                        match &again {
+                            Ok((sh, wave)) => eprintln!(
+                                "WAVE32-FOLD {} wave-wide branches (LDS/barrier/exec): wave {wave:?} hw_rt={}",
+                                st_wide.wide.len(),
+                                sh.hw_rt_ray_query
+                            ),
+                            Err(e) => eprintln!("WAVE32-FOLD fallback: {e}"),
+                        }
+                    }
+                    if matches!(&again, Ok((sh, _)) if !has_bvh || sh.hw_rt_ray_query) {
+                        return again;
+                    }
+                    lower::take_needs();
+                }
+            }
+        } else if lower::host_max_wave() == 32
+            && pairs_on()
+            && fold::should_fold_eagerly(native, p, st)
+        {
+            let again = paired(c, native, p, io, res);
+            if why {
+                match &again {
+                    Ok((sh, wave)) => eprintln!(
+                        "WAVE64-FOLD paired (LDS/barrier/exec, vgprs={}): wave {wave:?} hw_rt={}",
+                        native.vgprs,
+                        sh.hw_rt_ray_query
+                    ),
+                    Err(e) => eprintln!("WAVE64-FOLD paired fallback: {e}"),
+                }
+            }
+            if matches!(&again, Ok((sh, wave)) if *wave != Some(64) && (!has_bvh || sh.hw_rt_ray_query)) {
+                return again;
+            }
+            lower::take_needs();
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1324,10 +1397,24 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    let io = io::raise(p, native)?;
     let mut wide = std::collections::HashSet::new();
+    let initial_needs = lower::take_needs();
+    if !initial_needs.is_empty()
+        && let Ok(st0) = structure::structure(p)
+        && let Some(seed) = lower::branches_around(&st0, &initial_needs)
+    {
+        let allow_seed = match policy {
+            WidenPolicy::All => true,
+            WidenPolicy::SafeSingleWave => safe_single_wave_widen(p, &st0, &wide, &seed),
+            WidenPolicy::ActiveLoopLatch => false,
+        };
+        if allow_seed {
+            wide.extend(seed);
+        }
+    }
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
@@ -1438,28 +1525,13 @@ fn paired(
             what: "paired lanes outside compute",
         });
     };
-    if cs.threads.iter().product::<u32>() % 64 != 0 {
+    if cs.threads.iter().product::<u32>() == 0 {
         return Err(ShaderError::Unsupported {
             offset: 0,
-            what: "paired lanes in a thread group that does not fill its console waves",
+            what: "paired lanes in an empty thread group",
         });
     }
-    // every per-lane branch the wave's; again while that leaves another branch per lane
-    let mut wide = std::collections::HashSet::new();
-    let st = loop {
-        let st = structure::structure_wide(p, &wide)?;
-        let lanes: Vec<usize> = (0..st.exits.len())
-            .filter(|b| !wide.contains(b))
-            .filter(|&b| {
-                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
-                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
-            })
-            .collect();
-        if lanes.is_empty() {
-            break st;
-        }
-        wide.extend(lanes);
-    };
+    let st = fold::structure_all_lane_branches(p)?;
     lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
 }
 

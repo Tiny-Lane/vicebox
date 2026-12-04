@@ -93,7 +93,10 @@ impl Lower<'_> {
                 let &m = self.x.st.masks.get(&mask).ok_or("a wave reduction's untracked mask")?;
                 let c = self.cur;
                 let [x0, x1] = self.both(|l| {
-                    let on = l.boolean(m, c)?;
+                    let mut on = l.boolean(m, c)?;
+                    if let Some(a) = l.partial_active {
+                        on = l.s.m.bin(c, Bin::And, on, a);
+                    }
                     let (dl, dh) = (l.i32_of(lo)?, l.i32_of(hi)?);
                     Ok(l.masked_double(on, dl, dh))
                 })?;

@@ -124,6 +124,35 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
 }
 
 #[test]
+fn permlane_ignores_upper_opsel_bits() {
+    // RDNA2 ISA 12.12: OP_SEL[2:3] have no meaning for 32-bit v_permlane[x]16_b32;
+    // console shaders set OP_SEL = 0b1001 (FI=1, OP_SEL[3]=1) and must lower cleanly.
+    for (cross, extra_opsel, fi, bc) in [
+        (true, 1u32 << 3, true, false),
+        (false, 3u32 << 2, false, true),
+    ] {
+        let mut prog = native(cross, fi, bc, false, true);
+        let mut words: Vec<u32> = prog
+            .code
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let target_op = if cross { 0x378 } else { 0x377 };
+        let word = words
+            .iter_mut()
+            .find(|w| (**w >> 26) == 0x35 && ((**w >> 16) & 0x3FF) == target_op)
+            .expect("permlane opcode");
+        *word |= extra_opsel << 11;
+        prog.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let shader = lowered(&prog, 32).expect("permlane with upper OP_SEL bits should lower");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+}
+
+#[test]
 fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
     let mut native = native(true, true, false, false, false);
     let mut words: Vec<u32> = native

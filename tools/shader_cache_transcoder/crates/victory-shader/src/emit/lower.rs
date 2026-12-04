@@ -168,8 +168,8 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// One or more phis whose incoming value has no DXIL form were read: redo with them missing.
+    Retry(Vec<(Value, Why)>),
     Fail(ShaderError),
 }
 
@@ -264,11 +264,27 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
         tried_hw_rt |= l.rq_plan.has_lifted_loops();
         match l.run(counted) {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(items)) => {
+                let mut progressed = false;
+                let mut dup = None;
+                for (v, why) in items {
+                    if bad.insert(v, why).is_none() {
+                        progressed = true;
+                    } else if dup.is_none() {
+                        dup = Some((v, why));
+                    }
+                }
+                if !progressed {
                     if tried_hw_rt && ray_query::hw_rt() {
+                        if !NON_STRICT_JOINS.get() {
+                            if let Ok(ok) = without_strict_joins(|| lower_counted(parts, counted)) {
+                                return Ok(ok);
+                            }
+                        }
                         if std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|x| x != "0") {
-                            eprintln!("HWRT-FALLBACK retry-loop v={v:?} why={why}");
+                            if let Some((v, why)) = dup {
+                                eprintln!("HWRT-FALLBACK retry-loop v={v:?} why={why}");
+                            }
                         }
                         return ray_query::without_hw_rt(|| lower_counted(parts, counted));
                     }
@@ -280,6 +296,11 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
             }
             Err(Stop::Fail(e)) => {
                 if tried_hw_rt && ray_query::hw_rt() {
+                    if !NON_STRICT_JOINS.get() {
+                        if let Ok(ok) = without_strict_joins(|| lower_counted(parts, counted)) {
+                            return Ok(ok);
+                        }
+                    }
                     if std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|x| x != "0") {
                         eprintln!("HWRT-FALLBACK fail={e:?}");
                     }
@@ -645,6 +666,7 @@ struct LaneState {
     strides: HashMap<(usize, Site, u8), V>,
     view_addresses: HashMap<(usize, Site), (V, V)>,
     clane: Option<V>,
+    partial_active: Option<V>,
     rq_handles: HashMap<usize, V>,
     rq_active: HashMap<usize, Option<V>>,
 }
@@ -876,6 +898,20 @@ thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fallback flag disabling strict transitive phi failure when a shader
+    /// cannot lower under strict joins (preserving translation / HW-RT).
+    static NON_STRICT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn without_strict_joins<R>(f: impl FnOnce() -> R) -> R {
+    let before = NON_STRICT_JOINS.replace(true);
+    let result = f();
+    NON_STRICT_JOINS.set(before);
+    result
+}
+
+pub(super) fn all_lane_blocks_of(st: &Structured) -> Option<Vec<bool>> {
+    all_lane_blocks(st)
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
@@ -1623,6 +1659,7 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.strides, &mut t.strides);
         std::mem::swap(&mut self.view_addresses, &mut t.view_addresses);
         std::mem::swap(&mut self.clane, &mut t.clane);
+        std::mem::swap(&mut self.partial_active, &mut t.partial_active);
         std::mem::swap(&mut self.rq_handles, &mut t.rq_handles);
         std::mem::swap(&mut self.rq_active, &mut t.rq_active);
         self.upper = !self.upper;
@@ -2186,7 +2223,10 @@ impl<'a> Lower<'a> {
         let &m = self.x.st.masks.get(&mask).ok_or("a wave reduction's untracked mask")?;
         let c = self.cur;
         let [lo, hi] = self.both(|l| {
-            let on = l.boolean(m, c)?;
+            let mut on = l.boolean(m, c)?;
+            if let Some(a) = l.partial_active {
+                on = l.s.m.bin(c, Bin::And, on, a);
+            }
             let x = l.i32_of(src)?;
             let id = l.s.m.i32(ident);
             Ok(l.s.m.select(c, on, x, id))
@@ -2384,6 +2424,21 @@ impl<'a> Lower<'a> {
                 self.s.m.terminate(original, Term::CondBr(runs, body, done));
                 self.s.m.terminate(done, Term::Ret);
                 self.s.entry = body;
+            }
+        }
+        if self.twin.is_some()
+            && let StageIo::Cs(cs) = self.x.native.io
+        {
+            let total: u32 = cs.threads.iter().product();
+            if total % 64 != 0 {
+                let e = self.s.entry;
+                let limit = self.s.m.i32(total);
+                let _ = self.both(|l| {
+                    let tid = l.console_thread();
+                    let active = l.s.m.cmp(e, pred::IULT, tid, limit);
+                    l.partial_active = Some(active);
+                    Ok(())
+                });
             }
         }
         self.find_coherent();
@@ -4030,15 +4085,16 @@ impl<'a> Lower<'a> {
                 }
                 // (the paired form: the upper lanes' bits too, lanes 32-63)
                 let bits = if self.twin.is_some() {
-                    self.both(|l| l.boolean(m, at)).map(|[a, b]| (a, Some(b)))
+                    self.both(|l| {
+                        let b = l.boolean(m, at)?;
+                        Ok(l.launched(at, b, lo))
+                    })
+                    .map(|[a, b]| (a, Some(b)))
                 } else {
-                    self.boolean(m, at).map(|a| (a, None))
+                    self.boolean(m, at).map(|a| (self.launched(at, a, lo), None))
                 };
                 self.balloting.remove(&lo);
                 let (bit, upper) = bits?;
-                // (Fox T, after upstream 06fe22a) EXEC's ballot: not the threads a
-                // partial final group keeps for its barriers.
-                let bit = self.launched(at, bit, lo);
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
                 let r = self
@@ -4805,7 +4861,13 @@ impl<'a> Lower<'a> {
         };
         if self.twin.is_some() {
             let at = at(self)?;
-            let [lo, hi] = self.both(|l| l.boolean(m, at))?;
+            let [lo, hi] = self.both(|l| {
+                let mut b = l.boolean(m, at)?;
+                if let Some(a) = l.partial_active {
+                    b = l.s.m.bin(at, Bin::And, b, a);
+                }
+                Ok(b)
+            })?;
             let either = self.s.m.bin(at, Bin::Or, lo, hi);
             self.s.flags |= flags::WAVE_OPS;
             return Ok(self.s.op(at, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[either]));
@@ -4857,7 +4919,19 @@ impl<'a> Lower<'a> {
             // says what it says on the console (no set bit for "some lane", no objection to
             // "every lane").
             let c = self.cur;
-            let [lo, hi] = self.both(|l| l.boolean(when, c))?;
+            let [lo, hi] = self.both(|l| {
+                let mut mine = l.boolean(when, c)?;
+                if let Some(a) = l.partial_active {
+                    mine = if any {
+                        l.s.m.bin(c, Bin::And, mine, a)
+                    } else {
+                        let one = l.s.m.bool(true);
+                        let inactive = l.s.m.bin(c, Bin::Xor, a, one);
+                        l.s.m.bin(c, Bin::Or, mine, inactive)
+                    };
+                }
+                Ok(mine)
+            })?;
             let pair = self.s.m.bin(c, if any { Bin::Or } else { Bin::And }, lo, hi);
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -5780,7 +5854,7 @@ impl<'a> Lower<'a> {
             "v_readfirstlane_b32" => {
                 let [(lo, in_lo), (hi, in_hi)] = self.both(|l| {
                     let x = l.src(inst, 0)?;
-                    let guard = l.guard(b, i)?;
+                    let guard = l.memory_guard(b, i)?;
                     Ok(l.first_lane(x, guard))
                 })?;
                 // the first lane in EXEC is a lower one if there is one; with none, lane 0
@@ -5807,7 +5881,7 @@ impl<'a> Lower<'a> {
                 let [(from_lo, x_lo, g_lo), (from_hi, x_hi, g_hi)] = self.both(|l| {
                     let at = l.vgprs(inst, addr, 1)?[0];
                     let x = l.vgprs(inst, data, 1)?[0];
-                    let guard = l.guard(b, i)?;
+                    let guard = l.memory_guard(b, i)?;
                     let (o, two) = (l.s.m.i32(offset), l.s.m.i32(2));
                     let at = l.s.m.bin(c, Bin::Add, at, o);
                     let from = l.s.m.bin(c, Bin::LShr, at, two);
@@ -9370,8 +9444,10 @@ impl<'a> Lower<'a> {
             "v_permlane16_b32" | "v_permlanex16_b32" => {
                 // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
                 // in this row of 16, or the other row of the same 32-lane half.
-                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
-                if v.abs != 0 || v.neg != 0 || v.opsel & !3 != 0 {
+                // OP_SEL[0:1] are fetch-inactive and bound-control; OP_SEL[2:3]
+                // have no effect on a 32-bit operation and may be set by the
+                // console compiler.
+                if v.abs != 0 || v.neg != 0 {
                     return Err("permlane input modifiers");
                 }
                 self.cross_lane(false)?;
@@ -10469,16 +10545,14 @@ impl<'a> Lower<'a> {
         let Some(&interp) = self.interps.get(&site) else {
             // The first half of a pair: its second half interpolates the attribute itself, so
             // this half has no value of its own. Where its register is kept, a 16-bit write over
-            // it reads 0 for the half it keeps (`v_fma_mix*`); read as data, the program is
-            // translated once more with first halves evaluated as the pairs they start
-            // ([`with_first_half_pairs`]). (Writing 0 here for every first half changed 59 of
-            // the title's pixel programs that translated already, and translated none more.)
-            // (portB) cool_fox writes the 0 (its form, kept by default); soldsawn's error and
-            // retry with `VICTORY_FIRST_HALF_RETRY=1`.
+            // it reads 0 for the half it keeps (`v_fma_mix*`); when read as data, return
+            // `FIRST_HALF` so `translate` retries with first halves evaluated as the pairs they
+            // start (`with_first_half_pairs`). Set `VICTORY_FIRST_HALF_RETRY=0` to revert to 0.
             static RETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let name = inst.name();
-            if !*RETRY.get_or_init(|| super::base_switch("VICTORY_FIRST_HALF_RETRY"))
-                && (name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16")
+            if !*RETRY.get_or_init(|| {
+                cfg!(test) || std::env::var_os("VICTORY_FIRST_HALF_RETRY").is_none_or(|v| v != "0")
+            }) && (name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16")
             {
                 let dst = match &inst.fields {
                     Fields::Vintrp { dst, .. } => Some(*dst),
@@ -13045,13 +13119,14 @@ impl<'a> Lower<'a> {
         };
         drain_pending_masks(self)?;
         // Propagate liveness transitively through chained phis so intermediate joins
-        // always materialize lazy barycentrics, root user data, lane-mask ballots,
+        // materialize lazy barycentrics, root user data, lane-mask ballots,
         // scc_some flags, and FIRST_HALF interpolation retries instead of silently
-        // substituting 0/false. Remaining unlowered errors on transitive non-mask
-        // phis stay gated by `VICTORY_STRICT_JOINS` so foliage MS shaders do not
-        // regress while vehicle paint PS and chained mask loops resolve cleanly.
+        // substituting 0/false. Default ON (`VICTORY_STRICT_JOINS=0` disables).
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        let strict = !NON_STRICT_JOINS.get()
+            && *STRICT.get_or_init(|| {
+                cfg!(test) || std::env::var_os("VICTORY_STRICT_JOINS").is_none_or(|v| v != "0")
+            });
         let mut live_phis = self.read_phis.clone();
         let mut work: Vec<Value> = live_phis.iter().copied().collect();
         while let Some(v) = work.pop() {
@@ -13085,7 +13160,17 @@ impl<'a> Lower<'a> {
             }
         }
         self.data_phis = keep_data;
-        for (v, b, i) in to_fill {
+        // Collect all missing/unlowered phi retries across this batch in one pass so
+        // `lower_counted` marks every bad phi at once instead of re-lowering once per phi.
+        let mut retries: Vec<(Value, Why)> = Vec::new();
+        let mut retry_seen: HashMap<Value, Why> = HashMap::new();
+        let mut push_retry = |val: Value, why: Why| {
+            retry_seen.entry(val).or_insert_with(|| {
+                retries.push((val, why));
+                why
+            });
+        };
+        for &(v, b, i) in &to_fill {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             let live = live_phis.contains(&phi.value);
@@ -13134,8 +13219,12 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) if strict_phi => return Err(Stop::Retry(phi.value, why)),
-                            Err(_) => self.s.m.i32(0),
+                            Err(why) => {
+                                if strict_phi {
+                                    push_retry(phi.value, why);
+                                }
+                                self.s.m.i32(0)
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -13161,28 +13250,36 @@ impl<'a> Lower<'a> {
                                 for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
                                     need(other);
                                 }
-                                return Err(Stop::Retry(phi.value, LANE_MASK));
+                                push_retry(phi.value, LANE_MASK);
                             }
                             self.s.m.bool(false)
                         } else {
                             match self.scc_some(arg) {
                                 Ok(x) => x,
-                                Err(why) if strict_phi => return Err(Stop::Retry(phi.value, why)),
-                                Err(_) => self.s.m.bool(false),
+                                Err(why) => {
+                                    if strict_phi {
+                                        push_retry(phi.value, why);
+                                    }
+                                    self.s.m.bool(false)
+                                }
                             }
                         }
                     }
                     (Some(Val::Missing(why)), _) if live && why == FIRST_HALF => {
-                        return Err(Stop::Retry(phi.value, why));
+                        push_retry(phi.value, why);
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     (Some(Val::Bit(_)), false) if strict_phi => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        push_retry(phi.value, "an SCC joined with SGPR values");
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if strict_phi => {
-                        return Err(Stop::Retry(phi.value, why));
+                        push_retry(phi.value, why);
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     _ if strict_phi => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        push_retry(phi.value, "a join of mismatched values");
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
@@ -13190,6 +13287,42 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        if !retries.is_empty() {
+            // Propagate newly failed phis transitively through phi-to-phi chains in
+            // this batch so a K-deep phi chain settles in one re-lowering pass.
+            let st = self.x.st;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(_, b, i) in &to_fill {
+                    let phi = &p.blocks[b].phis[i];
+                    if retry_seen.contains_key(&phi.value)
+                        || !self.read_phis.contains(&phi.value)
+                    {
+                        continue;
+                    }
+                    let bit = phi.reg == Reg::Scc;
+                    let numbers = !bit
+                        && !st.masks.contains_key(&phi.value)
+                        && !st.highs.contains_key(&phi.value)
+                        && phi
+                            .args
+                            .iter()
+                            .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+                    for &arg in &phi.args {
+                        if let Some(&why) = retry_seen.get(&arg)
+                            && !(numbers && self.dead(arg, &mut Vec::new()))
+                        {
+                            retry_seen.insert(phi.value, why);
+                            retries.push((phi.value, why));
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return Err(Stop::Retry(retries));
         }
         // Materializing chained lane-mask/scc_some phis above can create new
         // Atom::Phi mask joins via `boolean`; fill them before finishing.
@@ -13771,7 +13904,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
             0xF490_0180,

@@ -1610,3 +1610,139 @@ fn wave32_complement_mask_behind_branch_lowers_and_runs_exact() {
     }
     eprintln!("ran on the hardware device: native wave32 ~exec_lo exact across all masks");
 }
+
+/// Wave32 compute shader with LDS + `s_barrier` behind a lane-mask branch:
+/// `fold::wave_wide_branches` keeps the branch wave-wide so `s_barrier` retains
+/// its thread-group sync bit (not `fence_only`) and LDS accesses stay ordered.
+#[test]
+fn wave32_lds_barrier_keeps_group_sync_via_wave_wide_branches() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+        0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+        0xBF88_000B, // s_cbranch_execz +11 (skip LDS + barrier + store)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (byte offset = lane * 4)
+        0x4A04_00C1, // v_add_nc_u32 v2, -1, v0 -> actually use v0 + 100 below
+        0xD834_0000, // ds_write_b32 v1, v2
+        0x0000_0201,
+        0xBF8A_0000, // s_barrier
+        0x3A06_0081, // v_xor_b32 v3, 1, v0 (partner lane = lane ^ 1)
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xD8D8_0000, // ds_read_b32 v4, v3
+        0x0400_0003,
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 1, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        0xBEFE_030D, // s_mov_b32 exec_lo, s13
+    ];
+    let native = native_with(&words, false, 64, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(super::fold::uses_lds_or_barrier(&p));
+    assert!(!super::fold::wave_wide_branches(&p, &st).is_empty());
+    let io = io::raise(&p, &native).expect("io");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+    let empty = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::emit(&empty, &native, &p, &st, &io, &res).expect("emit wave32 LDS+barrier");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if u.root == RootType::Constants && u.dword == 0 {
+            ud[u.index as usize] = 64;
+        }
+    }
+    let out = host
+        .dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(64)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        })
+        .expect("dispatch wave32 LDS+barrier");
+    for t in 0..64u32 {
+        let partner = t ^ 1;
+        let want = partner.wrapping_sub(1);
+        assert_eq!(out[0][t as usize], want, "lane {t} expected partner {partner} - 1");
+    }
+}
+
+/// Wave64 compute shader that masks lanes out via `s_cbranch_execz` and later
+/// widens EXEC back to all lanes (`s_or_saveexec_b64 s[12:13], -1`) before a
+/// cross-lane wave OR and `v_readlane_b32`: `fold::widens_exec` routes it to
+/// paired-lane folding so lanes that took the skip stay alive.
+#[test]
+fn wave64_widens_exec_survives_early_branch_and_reads_lane_zero() {
+    let mut words = vec![
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0 (lanes < s0)
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0003, // s_cbranch_execz +3 (skip v7 setup when s0 == 0)
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+        0xBEFE_04C1, // s_mov_b64 exec, -1 (re-enable all 64 lanes)
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ]);
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(super::fold::widens_exec(&p), "expected widens_exec=true");
+    assert!(super::fold::should_fold_eagerly(&native, &p, &st));
+    let io = io::raise(&p, &native).expect("io");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+    let empty = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::emit(&empty, &native, &p, &st, &io, &res).expect("emit widens_exec");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (s0, want) in [(0u32, 0u32), (1, 1), (32, 0xFFFF), (40, 0xF_FFFF), (64, u32::MAX)] {
+        let Some(got) = on_the_card(&shader, [s0, 0]) else { return };
+        assert_eq!(got, want, "widens_exec s0={s0}");
+    }
+}
+
+/// Partial-group Wave64 compute shader (`threads = [48, 1, 1]`, not a multiple
+/// of 64) lowered via paired lanes: active lanes `0..47` compute exact wave OR
+/// and store to UAV while out-of-group upper lanes `48..63` neither pollute the
+/// OR nor write memory.
+#[test]
+fn paired_lanes_partial_group_masks_inactive_upper_lanes() {
+    let mut words = vec![
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (byte offset = lane * 4)
+        0x7E04_0207, // v_mov_b32 v2, s7
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 2 << 8 | 1, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ]);
+    let native = native_of(&words, true, 48);
+    let shader = paired(&native);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&shader, [0, 0, 0, 0], 64) else { return };
+    let want_or: u32 = (0..48u32).fold(0u32, |m, t| m | (1u32 << (t >> 1)));
+    assert_eq!(want_or, 0x00FF_FFFF);
+    for t in 0..64usize {
+        let want = if t < 48 { want_or } else { 0 };
+        assert_eq!(got[t], want, "partial group 48 lane {t}");
+    }
+}
