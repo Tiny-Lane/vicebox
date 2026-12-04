@@ -249,7 +249,11 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
             v[1] - ray.origin[1],
             v[2] - ray.origin[2],
         ];
-        (r[kx] - sx * r[kz], r[ky] - sy * r[kz], sz * r[kz])
+        (
+            (-sx).mul_add(r[kz], r[kx]),
+            (-sy).mul_add(r[kz], r[ky]),
+            sz * r[kz],
+        )
     };
     let (ax, ay, az) = sheared(&p[0]);
     let (bx, by, bz) = sheared(&p[1]);
@@ -260,7 +264,7 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
     let behind = u < 0.0 || v < 0.0 || w < 0.0;
     let before = u > 0.0 || v > 0.0 || w > 0.0;
     let det = u + (v + w);
-    let t = (u * az + v * bz) + w * cz;
+    let t = w.mul_add(cz, v.mul_add(bz, u * az));
     let ahead = det > 0.0 && t >= 0.0 || det < 0.0 && t <= 0.0;
     if !(behind && before) && ahead {
         [t, det, v, w]

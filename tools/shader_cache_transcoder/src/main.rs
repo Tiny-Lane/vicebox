@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use victory_shader::emit::{
     self, validator::Validator, HostShader, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_TABLE_STRIDES, StaticSampler, TABLE_ACCESS_BUFFER_SRV, TABLE_ACCESS_BUFFER_UAV,
-    TABLE_ACCESS_CBV, TABLE_ACCESS_CLASSIFIED, TABLE_ACCESS_DYNAMIC_SPAN,
+    SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, StaticSampler, TABLE_ACCESS_BUFFER_SRV,
+    TABLE_ACCESS_BUFFER_UAV, TABLE_ACCESS_CBV, TABLE_ACCESS_CLASSIFIED, TABLE_ACCESS_DYNAMIC_SPAN,
     TABLE_ACCESS_TEXTURE_SRV, TABLE_ACCESS_TEXTURE_UAV, USER_BVH_EMPTY,
 };
 use victory_shader::gfx10::Fields;
@@ -50,6 +50,9 @@ const FEAT_DIRECT_RESOURCE_HEAP_BUFFER_READ: u32 = 1 << 15;
 const FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_READ: u32 = 1 << 16;
 const FEAT_DIRECT_RESOURCE_HEAP_BUFFER_UAV: u32 = 1 << 17;
 const FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_UAV: u32 = 1 << 18;
+const FEAT_SLOT_VIEW_ADDRESSES: u32 = 1 << 19;
+
+const MIN_SYNTHETIC_ROOT_SLOT: u8 = SLOT_VIEW_ADDRESSES;
 
 const TARGET_FLAG_RDNA: u32 = 1 << 0;
 const TARGET_FLAG_VALIDATED: u32 = 1 << 1;
@@ -330,6 +333,9 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
     if shader.root_srvs.contains(&SLOT_TABLE_STRIDES) {
         mask |= FEAT_SLOT_TABLE_STRIDES;
     }
+    if shader.root_srvs.contains(&SLOT_VIEW_ADDRESSES) {
+        mask |= FEAT_SLOT_VIEW_ADDRESSES;
+    }
     if shader.root_srvs.contains(&SLOT_MEMORY) || shader.root_uavs.contains(&SLOT_FAULTS) {
         mask |= FEAT_SLOT_MEMORY;
     }
@@ -349,9 +355,9 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
     if !shader.static_samplers.is_empty() {
         mask |= FEAT_STATIC_SAMPLERS;
     }
-    if shader.root_cbvs.iter().any(|&r| r < 252)
-        || shader.root_srvs.iter().any(|&r| r < 252)
-        || shader.root_uavs.iter().any(|&r| r < 252)
+    if shader.root_cbvs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
+        || shader.root_srvs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
+        || shader.root_uavs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
     {
         mask |= FEAT_ROOT_DESCRIPTORS;
     }
@@ -1492,7 +1498,7 @@ fn main() {
 
     let mut by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
-    let mut feat_counts = [0usize; 19];
+    let mut feat_counts = [0usize; 20];
     let mut clean_no_special_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut clean_without_mem_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut direct_heap_by_stage: BTreeMap<u32, StageDirectHeapStats> = BTreeMap::new();
@@ -1543,7 +1549,11 @@ fn main() {
             if (flags & TABLE_ACCESS_BUFFER_UAV) != 0 { ta.buf_uav += 1; }
             if (flags & TABLE_ACCESS_TEXTURE_UAV) != 0 { ta.tex_uav += 1; }
         }
-        let special_mask = FEAT_SLOT_STRIDES | FEAT_SLOT_TABLE_STRIDES | FEAT_SLOT_MEMORY | FEAT_SPECIAL_USER_DATA;
+        let special_mask = FEAT_SLOT_STRIDES
+            | FEAT_SLOT_TABLE_STRIDES
+            | FEAT_SLOT_VIEW_ADDRESSES
+            | FEAT_SLOT_MEMORY
+            | FEAT_SPECIAL_USER_DATA;
         if (r.feature_mask & special_mask) == 0 {
             *clean_no_special_by_stage.entry(r.stage).or_default() += 1;
         }
@@ -1711,7 +1721,7 @@ fn main() {
         "ROOT_INDEXED_VIEWS",
         "DIRECT_HEAP_INDEXING (SFI0)",
         "STATIC_SAMPLERS",
-        "ROOT_DESCRIPTORS (cbv/srv/uav<252)",
+        "ROOT_DESCRIPTORS (cbv/srv/uav<251)",
         "WAVE_OPS (SFI0)",
         "HALF_VIEWS (16-bit typed SRV/UAV)",
         "BVH_EMPTY_BRANCH (USER_BVH_EMPTY)",
@@ -1723,6 +1733,7 @@ fn main() {
         "DIRECT_RESOURCE_HEAP_TEXTURE_READ",
         "DIRECT_RESOURCE_HEAP_BUFFER_UAV",
         "DIRECT_RESOURCE_HEAP_TEXTURE_UAV",
+        "SLOT_VIEW_ADDRESSES (t251)",
     ];
     let _ = writeln!(&mut report, "\nFeature Mask Counts (across {} translated shaders):", records.len());
     for (bit, name) in feat_names.iter().enumerate() {
@@ -2705,5 +2716,95 @@ mod tests {
         );
         assert_eq!(mask_off, 0);
         assert_eq!(u32_le(&bytes_off, 104), Some(0));
+    }
+
+    #[test]
+    fn feature_mask_slot_view_addresses_sets_bit19_without_root_descriptors() {
+        let mut words = Vec::new();
+        // s0 = ResourceHeap, s1 = dynamic slot index, s2 = output UAV table
+        words.push(0x8000_0000 | (0x1E << 23) | (4 << 16) | ((0x80 + 5) << 8) | 1); // s_lshl_b32 s4, s1, 5
+        words.push(0x8000_0000 | (4 << 16) | (4 << 8) | 0); // s_add_u32 s4, s0, s4
+        words.push(s_mov_b32(5, 0x80)); // s_mov_b32 s5, 0
+        words.extend(s_load_dwordx4(8, 4, 0));
+        words.push(s_mov_b32(6, 2));
+        words.push(s_mov_b32(7, 0x80));
+        words.extend(s_load_dwordx4(12, 6, 0));
+        words.push(0xBF8C_0070); // s_waitcnt 0
+        words.push(v_mov_b32(4, 8));
+        words.extend(buffer_store_dword(4, 12, 0));
+        words.push(S_ENDPGM);
+
+        let (_, shader) = translate_synthetic_cs(
+            &words,
+            vec![
+                root_param(RootType::ResourceHeap, 0, 1, 0),
+                root_param(RootType::Constants, 1, 1, 1),
+                root_param(RootType::Table, 2, 1, 2),
+            ],
+            vec![used_table(ResourceType::Uav, 0, 4, 2, 2)],
+            3,
+        );
+        assert!(shader.root_srvs.contains(&SLOT_VIEW_ADDRESSES));
+        let mask = compute_feature_mask(&shader);
+        assert_ne!(
+            mask & FEAT_SLOT_VIEW_ADDRESSES,
+            0,
+            "FEAT_SLOT_VIEW_ADDRESSES (bit 19) must be set, mask={mask:#x}"
+        );
+        assert_eq!(
+            mask & FEAT_ROOT_DESCRIPTORS,
+            0,
+            "synthetic t251 must not set FEAT_ROOT_DESCRIPTORS, mask={mask:#x}"
+        );
+    }
+
+    #[test]
+    fn compute_table_spans_marks_dynamic_view_address_table_dynamic_buffer_srv() {
+        let mut words = Vec::new();
+        // s0 = Table (slot 3), s1 = dynamic slot index, s2 = output UAV table (slot 2)
+        words.push(0x8000_0000 | (0x1E << 23) | (4 << 16) | ((0x80 + 5) << 8) | 1); // s_lshl_b32 s4, s1, 5
+        words.push(0x8000_0000 | (4 << 16) | (4 << 8) | 0); // s_add_u32 s4, s0, s4
+        words.push(s_mov_b32(5, 0x80)); // s_mov_b32 s5, 0
+        words.extend(s_load_dwordx4(8, 4, 0));
+        words.push(s_mov_b32(6, 2));
+        words.push(s_mov_b32(7, 0x80));
+        words.extend(s_load_dwordx4(12, 6, 0));
+        words.push(0xBF8C_0070); // s_waitcnt 0
+        words.push(v_mov_b32(4, 8));
+        words.extend(buffer_store_dword(4, 12, 0));
+        words.push(S_ENDPGM);
+
+        let (program, shader) = translate_synthetic_cs(
+            &words,
+            vec![
+                root_param(RootType::Table, 0, 1, 3),
+                root_param(RootType::Constants, 1, 1, 1),
+                root_param(RootType::Table, 2, 1, 2),
+            ],
+            vec![
+                used_table(ResourceType::Srv, 0, 4, 0, 3),
+                used_table(ResourceType::Uav, 0, 4, 2, 2),
+            ],
+            3,
+        );
+        let mask = compute_feature_mask(&shader);
+        assert_ne!(mask & FEAT_SLOT_VIEW_ADDRESSES, 0);
+        assert_eq!(mask & FEAT_ROOT_DESCRIPTORS, 0);
+
+        let spans = compute_table_spans_for_program(&shader, &program);
+        assert_eq!(
+            spans.get(&3),
+            Some(&(
+                0,
+                false,
+                TABLE_ACCESS_DYNAMIC_SPAN | TABLE_ACCESS_CLASSIFIED | TABLE_ACCESS_BUFFER_SRV
+            )),
+            "dynamic Table view-address read must emit dynamic buffer-SRV span, spans={spans:?}"
+        );
+        assert_eq!(
+            spans.get(&2),
+            Some(&(1, false, TABLE_ACCESS_CLASSIFIED | TABLE_ACCESS_BUFFER_UAV)),
+            "output UAV table span must remain exact, spans={spans:?}"
+        );
     }
 }

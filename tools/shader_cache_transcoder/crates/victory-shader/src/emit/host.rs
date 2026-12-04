@@ -999,6 +999,8 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube-array SRV (face size, mip count, cube count, texels in D3D subresource order).
+    CubeArray(u32, u16, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
@@ -1178,10 +1180,13 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) => {
+                        let (w, h, mut texels, faces, mips, cubes) = match *v {
+                            View::Texture(w, h, t) => (w, h, t, 1u32, 1u16, 0u16),
+                            View::Cube(n, mips, t) => (n, n, t, 6u32, mips, 1u16),
+                            View::CubeArray(n, mips, cubes, t) => {
+                                (n, n, t, 6u32 * u32::from(cubes), mips, cubes)
+                            }
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1231,20 +1236,35 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                TextureCube: D3D12_TEXCUBE_SRV {
-                                    MipLevels: u32::from(mips),
-                                    ..Default::default()
+                        let srv_desc = match *v {
+                            View::Cube(..) => Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    TextureCube: D3D12_TEXCUBE_SRV {
+                                        MipLevels: u32::from(mips),
+                                        ..Default::default()
+                                    },
                                 },
-                            },
+                            }),
+                            View::CubeArray(..) => Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                        MipLevels: u32::from(mips),
+                                        NumCubes: u32::from(cubes),
+                                        ..Default::default()
+                                    },
+                                },
+                            }),
+                            _ => None,
                         };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            srv_desc.as_ref().map(|d| d as *const _),
                             at,
                         );
                         keep.push(tex);

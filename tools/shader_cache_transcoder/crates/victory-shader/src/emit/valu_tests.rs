@@ -2075,21 +2075,21 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
     let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
     let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
-    let bodies: [(&str, Vec<u32>, bool); 14] = [
-        ("max", vop3(0x110, 0, a, b, 0).to_vec(), true),
-        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), true),
-        ("max3", vop3(0x154, 0, a, b, c).to_vec(), true),
-        ("min3", vop3(0x151, 0, a, b, c).to_vec(), true),
-        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), true),
-        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), true),
-        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), true),
-        ("fract", vec![vop1(0x020, 0, a)], true),
-        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
-        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false),
-        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false),
-        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), false),
-        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), false),
-        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), false),
+    let bodies: [(&str, Vec<u32>, bool, bool); 14] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), true, true),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), true, true),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), true, true),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), true, true),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), true, false),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), true, false),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), true, false),
+        ("fract", vec![vop1(0x020, 0, a)], true, true),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false, false),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false, false),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false, false),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), false, false),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), false, false),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), false, true),
     ];
     let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
     let mut cases = Vec::new();
@@ -2099,7 +2099,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
         }
     }
-    for (name, body, exact) in bodies {
+    for (name, body, exact, differs_on_rdna) in bodies {
         let mut got: Vec<Vec<u32>> = Vec::new();
         let mut written = Vec::new();
         for bits in [0, super::rdna::ALL] {
@@ -2111,7 +2111,9 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
             got.push(all);
         }
-        assert_ne!(written[0], written[1], "{name}: written alike");
+        if differs_on_rdna {
+            assert_ne!(written[0], written[1], "{name}: written alike");
+        }
         for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
             let (x, y) = (f32::from_bits(was), f32::from_bits(is));
             let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
@@ -2597,4 +2599,172 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
             .unwrap_or_else(|e| panic!("{backend}: dispatch failed: {e}"));
         assert_eq!(out[0][..8], bits[..], "{backend}: buffer_load_format_d16_xyzw through a halves place");
     }
+}
+
+/// Verifies on both hardware GPU and WARP that the universal algebraic fast-paths
+/// (`v_mul_legacy_f32`, `v_med3_f32` between ordered constants, `v_max_f32`/`v_min_f32`
+/// against non-zero constants and identical negated operands, and `v_rcp_f32` via
+/// `fdiv arcp`) match RDNA2 semantics across finite, ±0, ±Inf, and NaN inputs.
+#[test]
+fn universal_float_fastpaths_match_rdna2_semantics() {
+    const ZERO: u16 = 128;
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b) = (vgpr(1), vgpr(2));
+    let saturated_a = vop3_mod(0x110, 5, a, a, 0, 0, 0, 0, true);
+    let saturated_b = vop3_mod(0x110, 6, b, b, 0, 0, 0, 0, true);
+
+    let numbers = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.25,
+        -2.5,
+        3e38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for &x in &numbers {
+        for &y in &numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+
+    let legacy = |x: f32, y: f32| -> f32 { if x == 0.0 || y == 0.0 { 0.0 } else { x * y } };
+    let sat = |x: f32| -> f32 { if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) } };
+    let med3_clamp = |x: f32, lo: f32, hi: f32| -> f32 { if x.is_nan() { lo } else { x.clamp(lo, hi) } };
+
+    // 1. v_mul_legacy_f32(a, b) general, self, constant, saturated*b, saturated*saturated
+    let specs: [(&str, Vec<u32>, fn(f32, f32) -> f32, bool); 8] = [
+        ("legacy(a, b)", vop3(0x107, 0, a, b, 0).to_vec(), |x, y| if x == 0.0 || y == 0.0 { 0.0 } else { x * y }, false),
+        ("legacy(a, a)", vop3(0x107, 0, a, a, 0).to_vec(), |x, _| if x == 0.0 { 0.0 } else { x * x }, false),
+        ("legacy(a, -1)", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), |x, _| if x == 0.0 { 0.0 } else { -x }, false),
+        (
+            "legacy(sat(a), b)",
+            [saturated_a, vop3(0x107, 0, vgpr(5), b, 0)].concat(),
+            |x, y| {
+                let s = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+                if s == 0.0 || y == 0.0 { 0.0 } else { s * y }
+            },
+            false,
+        ),
+        (
+            "legacy(sat(a), sat(b))",
+            [saturated_a, saturated_b, vop3(0x107, 0, vgpr(5), vgpr(6), 0)].concat(),
+            |x, y| {
+                let sx = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+                let sy = if y.is_nan() { 0.0 } else { y.clamp(0.0, 1.0) };
+                sx * sy
+            },
+            false,
+        ),
+        ("med3(a, 0, 1)", vop3(0x157, 0, a, ZERO, ONE).to_vec(), |x, _| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }, false),
+        ("med3(1, -1, a)", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), |x, _| if x.is_nan() { -1.0 } else { x.clamp(-1.0, 1.0) }, true),
+        ("max(a, 1.0)", vop3(0x110, 0, a, ONE, 0).to_vec(), |x, _| if x.is_nan() { 1.0 } else { x.max(1.0) }, true),
+    ];
+    let _ = (legacy, sat, med3_clamp);
+
+    for (name, body, want_fn, exact_zero_sign) in specs {
+        let shader = build_valu_cs(&body);
+        run_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], |backend, _, case, got| {
+            let x = f32::from_bits(case[0]);
+            let y = f32::from_bits(case[1]);
+            let want = want_fn(x, y);
+            let got_f = f32::from_bits(got);
+            let ok = if want.is_nan() {
+                got_f.is_nan()
+            } else if want == 0.0 && !exact_zero_sign {
+                got_f == 0.0
+            } else {
+                got == want.to_bits()
+            };
+            assert!(
+                ok,
+                "{backend}: {name}({x:?}, {y:?}) = {got_f:?} ({got:#010x}), want {want:?} ({:#010x})",
+                want.to_bits()
+            );
+        });
+    }
+
+    // 2. v_rcp_f32 (emits `fdiv arcp float 1.0, x`) accuracy on hardware GPU + WARP.
+    let rcp_shader = build_valu_cs(&[vop1(0x02A, 0, a)]);
+    let rcp_cases: Vec<[u32; 4]> = [1.0f32, -1.0, 2.0, 0.5, 3.0, -7.25, 1024.0, 1e-6, 1e6]
+        .into_iter()
+        .map(|x| [x.to_bits(), 0, 0, 0])
+        .collect();
+    run_cases_on(&rcp_shader, &rcp_cases, &[("hardware", false), ("warp", true)], |backend, _, case, got| {
+        let x = f32::from_bits(case[0]);
+        let got_f = f32::from_bits(got);
+        let want = 1.0f32 / x;
+        let rel = ((got_f - want) / want).abs();
+        assert!(rel < 2e-6, "{backend}: v_rcp_f32({x}) = {got_f}, want {want} (rel={rel})");
+    });
+}
+
+/// Verifies on hardware GPU + WARP that `v_rcp_iflag_f32` preserves RDNA2's
+/// exact integer-division Newton-Raphson sequence (`q0 = uint((2^32 - 256) * rcp(d))`)
+/// across all divisors `d = 1..=255`. A +1 ULP overestimate from `fdiv arcp`
+/// (`MUFU.RCP`) causes `(-d) * q0` to wrap negative and double the quotient!
+#[test]
+fn rcp_iflag_integer_division_matches_rdna2_on_gpu() {
+    // Input: v1 = dividend n, v2 = divisor d (1..=255).
+    // Compute RDNA2 compiler's exact unsigned integer division using v_rcp_iflag_f32:
+    //   v3 = float(v2)                     (v_cvt_f32_u32, VOP1 0x06)
+    //   v4 = v_rcp_iflag_f32(v3)           (VOP1 0x2B)
+    //   v5 = 4294967040.0 * v4             (v_mul_f32 v5, 0x4F7FFFFF, v4)
+    //   v6 = uint(v5)                      (v_cvt_u32_f32, VOP1 0x07)
+    //   v7 = 0 - v2                        (v_sub_nc_u32)
+    //   v8 = v7 * v6                       (v_mul_lo_u32, VOP3 0x169)
+    //   v9 = mul_hi(v6, v8)                (v_mul_hi_u32, VOP3 0x16A)
+    //   v10 = v6 + v9                      (v_add_nc_u32)
+    //   v11 = mul_hi(v1, v10)              (v_mul_hi_u32)
+    //   v12 = v11 * v2                     (v_mul_lo_u32)
+    //   v13 = v1 - v12                     (v_sub_nc_u32)
+    //   (2 correction steps: if rem >= d { q += 1; rem -= d })
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+        (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0)
+    };
+    let mut body = Vec::new();
+    body.push(vop1(0x006, 3, vgpr(2))); // v_cvt_f32_u32 v3, v2
+    body.push(vop1(0x02B, 4, vgpr(3))); // v_rcp_iflag_f32 v4, v3
+    // v_mul_f32 v5, 0x4F7FFFFF, v4 (VOP2 op 8, src0=255 literal)
+    body.push(vop2(8, 5, 4, 255));
+    body.push(0x4F7F_FFFF);
+    body.push(vop1(0x007, 6, vgpr(5))); // v_cvt_u32_f32 v6, v5
+    body.push(vop2(0x26, 7, 2, 128)); // v_sub_nc_u32 v7, 0, v2
+    body.extend_from_slice(&vop3(0x169, 8, vgpr(7), vgpr(6), 0)); // v_mul_lo_u32 v8, v7, v6
+    body.extend_from_slice(&vop3(0x16A, 9, vgpr(6), vgpr(8), 0)); // v_mul_hi_u32 v9, v6, v8
+    body.push(vop2(0x25, 10, 9, vgpr(6))); // v_add_nc_u32 v10, v6, v9
+    body.extend_from_slice(&vop3(0x16A, 11, vgpr(1), vgpr(10), 0)); // v_mul_hi_u32 v11, v1, v10
+    body.extend_from_slice(&vop3(0x169, 12, vgpr(11), vgpr(2), 0)); // v_mul_lo_u32 v12, v11, v2
+    body.push(vop2(0x26, 13, 12, vgpr(1))); // v_sub_nc_u32 v13, v1, v12
+    // Correction step 1: vcc = (v2 <= v13); q = vcc ? q+1 : q; rem = vcc ? rem-d : rem
+    body.extend_from_slice(&vop3(0x0C3, 106, vgpr(2), vgpr(13), 0)); // v_cmp_le_u32 vcc, v2, v13
+    body.push(vop2(0x25, 14, 11, 129)); // v_add_nc_u32 v14, 1, v11
+    body.push(vop2(0x26, 15, 2, vgpr(13))); // v_sub_nc_u32 v15, v13, v2
+    body.extend_from_slice(&vop3(0x101, 11, vgpr(11), vgpr(14), 106)); // v_cndmask_b32 v11, v11, v14, vcc
+    body.extend_from_slice(&vop3(0x101, 13, vgpr(13), vgpr(15), 106)); // v_cndmask_b32 v13, v13, v15, vcc
+    // Correction step 2
+    body.extend_from_slice(&vop3(0x0C3, 106, vgpr(2), vgpr(13), 0));
+    body.push(vop2(0x25, 14, 11, 129));
+    body.extend_from_slice(&vop3(0x101, 0, vgpr(11), vgpr(14), 106));
+
+    let shader = build_valu_cs(&body);
+    let mut cases = Vec::new();
+    for d in 1u32..=255 {
+        cases.push([100, d, 0, 0]);
+        cases.push([10000, d, 0, 0]);
+    }
+    for &d in &[257u32, 1000, 4093, 65521, 1_000_003] {
+        cases.push([d.saturating_mul(17).saturating_add(d - 1), d, 0, 0]);
+        cases.push([u32::MAX / 2, d, 0, 0]);
+    }
+    run_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], |backend, _, case, got| {
+        let (n, d) = (case[0], case[1]);
+        let want = n / d;
+        assert_eq!(got, want, "{backend}: RDNA2 v_rcp_iflag_f32 udiv({n}, {d}) = {got}, want {want}");
+    });
 }

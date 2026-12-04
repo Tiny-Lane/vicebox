@@ -628,6 +628,18 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn the_128_byte_box_node_crossing_a_64k_page_boundary_matches_the_reference() {
+    // Node 2 (a 128-byte kind-5 box node) sits at `NODES + 0xC0 = 0x8C0` past
+    // `base`. With `base = 0x12_3456_F700`, node 2 starts at `0x12_3456_FFC0`,
+    // straddling the 64 KiB page boundary (exercising the cold page-crossing
+    // path of `bvh_second_half_words`), while node 0 at `0x12_3456_FF00` and
+    // nodes in the next page exercise the single-lookup same-page fast path.
+    let base = 0x12_3456_F700u64;
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with

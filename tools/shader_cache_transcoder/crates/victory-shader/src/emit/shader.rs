@@ -29,6 +29,20 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader
+/// that reads the 64-bit title virtual address out of a buffer descriptor
+/// picked dynamically from the view heap (`RootType::ResourceHeap`) or a
+/// dynamically indexed descriptor table (`RootType::Table`): a raw buffer of
+/// [`SLOT_VIEW_ADDRESSES_COUNT`] entries of two dwords (8 bytes per slot,
+/// byte offset `slot << 3`), entry `i` holding `{lo, hi}` — the low and high
+/// 32 bits of the title virtual address of the buffer view at view-heap slot
+/// `i` (`{0, 0}` for empty or non-buffer slots). Heap indices are clamped to
+/// `SLOT_VIEW_ADDRESSES_COUNT - 1`.
+pub const SLOT_VIEW_ADDRESSES: u8 = 251;
+/// Entries of the [`SLOT_VIEW_ADDRESSES`] buffer (8 bytes per entry:
+/// `{u32 lo, u32 hi}`): heap indices are clamped to
+/// `SLOT_VIEW_ADDRESSES_COUNT - 1`.
+pub const SLOT_VIEW_ADDRESSES_COUNT: u32 = SLOT_STRIDES_COUNT;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

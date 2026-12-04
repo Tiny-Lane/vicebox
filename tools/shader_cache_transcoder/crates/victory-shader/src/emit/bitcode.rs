@@ -83,6 +83,11 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    /// Float `fdiv arcp` (LLVM 3.7 BINOP opcode 4 with fast-math flag `0x10`):
+    /// lowers RDNA2's 1-ULP approximate hardware reciprocal `v_rcp_f32`/`f16`
+    /// so host compilers emit single-cycle SFU `RCP` instead of strict IEEE
+    /// software division while preserving NaN, Inf, and signed-zero semantics.
+    FDivRcp = 13,
 }
 
 /// `atomicrmw` operations.
@@ -890,6 +895,7 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(Bin::FDivRcp, a, b) => w.record(2, &[rel(*a), rel(*b), 4, 0x10]),
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

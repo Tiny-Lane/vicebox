@@ -1551,3 +1551,53 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
     }
     eprintln!("ran on the hardware device: partial counts 45, 1, 33, 0 exact in 32-lane waves");
 }
+
+/// Native 32-lane wave compute shader (`CS_TraceShadowRays_FullAdaptive` pattern):
+/// inside a per-lane skip (`if (lane < s0)`), reads `~exec_lo` (a lane mask holding lanes
+/// outside the active block) as data. Per-lane lowering rejects with `MASK_ELSEWHERE` and
+/// records the enclosing branch; widening that branch wave-wide lets `WaveActiveBallot`
+/// see all 32 host lanes with EXEC as a guard and zero barriers.
+#[test]
+fn wave32_complement_mask_behind_branch_lowers_and_runs_exact() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+        0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+        0xBF88_0004, // s_cbranch_execz +4 (over s_not, v_mov, buffer_store)
+        0xBE8E_077E, // s_not_b32 s14, exec_lo
+        0x7E0A_020E, // v_mov_b32 v5, s14
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+        0xBEFE_030D, // s_mov_b32 exec_lo, s13
+    ];
+    let native = native_of(&words, false, 32);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the skip");
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE),
+        "{:?}",
+        per_lane.err()
+    );
+    let st = structure::structure(&p).expect("structure");
+    assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
+    let shader = lowered(&native, &p, &HashSet::from([branch])).expect("widened native wave32");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (below, expected) in [
+        (32u32, 0u32),
+        (16, 0xFFFF_0000),
+        (10, !0x3FFu32),
+        (1, !1u32),
+        (0, 0), // no lane executes the store -> UAV stays 0
+    ] {
+        let Some(got) = on_the_card(&shader, [below, 0]) else { return };
+        assert_eq!(got, expected, "native wave32 ~exec_lo with {below} active lanes");
+    }
+    eprintln!("ran on the hardware device: native wave32 ~exec_lo exact across all masks");
+}
