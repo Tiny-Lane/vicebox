@@ -6,12 +6,20 @@
 
 namespace {
 
+void __cdecl InstallTitleXMemAndRuntimeHooks(
+    HMODULE mainExe,
+    const BoxPcXsXMemHostApiV1* host) noexcept
+{
+    vicebox_hooks::InstallTitleXMemProbes(mainExe, host);
+    vicebox_hooks::InstallTitleFpsUnlockHook(mainExe, host);
+}
+
 const BoxPcXsTitleHooksV1 g_viceboxTitleHooks = {
     kBoxPcXsTitleHooksAbiVersion,
     static_cast<uint32_t>(sizeof(BoxPcXsTitleHooksV1)),
     "ViceBox_Scarlett_Title",
     &vicebox_hooks::InstallTitleCpuIsaPatches,
-    &vicebox_hooks::InstallTitleXMemProbes,
+    &InstallTitleXMemAndRuntimeHooks,
     vicebox_hooks::GetTitleFfxHooksV1(),
     &vicebox_hooks::QueryTitleStreamingPageGlobals,
     &vicebox_hooks::ReserveTitleDisplayMemory,
@@ -108,6 +116,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH) {
         ::DisableThreadLibraryCalls(instance);
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        vicebox_hooks::ShutdownTitleFpsUnlockHook();
         vicebox_hooks::ShutdownTitleHooksOnDetach();
     }
     return TRUE;

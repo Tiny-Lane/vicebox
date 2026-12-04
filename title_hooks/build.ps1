@@ -52,7 +52,8 @@ $ninjaLines = @(
     'build obj\vicebox_cpu_isa_hooks.obj: cxx ..\vicebox_cpu_isa_hooks.cpp'
     'build obj\vicebox_ffx_hooks.obj: cxx ..\vicebox_ffx_hooks.cpp'
     'build obj\vicebox_xmem_audit.obj: cxx ..\vicebox_xmem_audit.cpp'
-    'build vicebox_title_hooks.dll: link_dll obj\vicebox_title_hooks.obj obj\vicebox_cpu_isa_hooks.obj obj\vicebox_ffx_hooks.obj obj\vicebox_xmem_audit.obj'
+    'build obj\vicebox_fps_hooks.obj: cxx ..\vicebox_fps_hooks.cpp'
+    'build vicebox_title_hooks.dll: link_dll obj\vicebox_title_hooks.obj obj\vicebox_cpu_isa_hooks.obj obj\vicebox_ffx_hooks.obj obj\vicebox_xmem_audit.obj obj\vicebox_fps_hooks.obj'
     ''
     'default vicebox_title_hooks.dll'
 )

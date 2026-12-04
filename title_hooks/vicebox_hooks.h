@@ -18,6 +18,11 @@ void __cdecl InstallTitleXMemProbes(
     HMODULE mainExe,
     const BoxPcXsXMemHostApiV1* host) noexcept;
 
+void __cdecl InstallTitleFpsUnlockHook(
+    HMODULE mainExe,
+    const BoxPcXsXMemHostApiV1* host) noexcept;
+void ShutdownTitleFpsUnlockHook() noexcept;
+
 const BoxPcXsFfxTitleHooksV1* GetTitleFfxHooksV1() noexcept;
 int __cdecl QueryTitleStreamingPageGlobals(
     const uint64_t** tablePointer, const uint64_t** cpuBase,
