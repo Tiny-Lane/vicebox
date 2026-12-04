@@ -2476,6 +2476,113 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
     }
 }
 
+/// Non-`d16` typed stores (`buffer_store_format_xyzw`) emit `bufferStore.f32`
+/// on `RWTypedBuffer<4xF32>`. Verify small integers (subnormal float bits such
+/// as 1, 2, 3, 180) and NaN/high-bit patterns round-trip cleanly into integer
+/// typed UAVs on hardware GPU and WARP.
+#[test]
+fn typed_non_d16_table_store_preserves_integer_bits() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32_UINT,
+    };
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut body = Vec::new();
+    // s[8:11] = table[0] (raw SRV input, 4 u32 per thread), s[12:15] = table[1] (typed UAV out)
+    body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+    // v6 = v0 << 4 (byte offset = thread * 16)
+    body.push(0x340C_0084); // v_lshlrev_b32 v6, 4, v0
+    // buffer_load_dwordx4 v[2:5], v6, s[8:11], 0 offen (op 0x0E, offen bit 12)
+    body.extend_from_slice(&mubuf_at(0x0E, 2, 6, 8, false, true, 0));
+    // buffer_store_format_xyzw v[2:5], v0, s[12:15], 0 idxen (op 0x07)
+    body.extend_from_slice(&mubuf_at(0x07, 2, 0, 12, true, false, 0));
+    let used = vec![
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        },
+        UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 1,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        },
+    ];
+    let shader = build_table_typed_cs(&body, used);
+
+    // 4 threads x 4 dwords: small integers (subnormal float bits), NaN bits, full u32 patterns.
+    let input_4x4: [u32; 16] = [
+        1, 2, 3, 180,
+        0, 0x0000_0001, 0x007F_FFFF, 0x7F80_0001,
+        0x7FC0_0000, 0x8000_0000, 0xDEAD_BEEF, 0xFFFF_FFFF,
+        42, 100, 255, 65535,
+    ];
+    let want_r32: [u32; 4] = [1, 0, 0x7FC0_0000, 42];
+    // D3D12 R16_UINT typed UAV store saturates u32 values > 0xFFFF to 0xFFFF.
+    let want_r16_packed: [u32; 2] = [0x0000_0001, 0x002A_FFFF];
+    let zeros_16 = [0u32; 16];
+    let zeros_4 = [0u32; 4];
+    let zeros_2 = [0u32; 2];
+
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Table && u.slot == 0 {
+                ud[u.index as usize] = 0;
+            }
+        }
+        let cases: [(&str, _, u32, &[u32], &[u32]); 3] = [
+            ("R32G32B32A32_UINT", DXGI_FORMAT_R32G32B32A32_UINT, 16, &zeros_16, &input_4x4),
+            ("R32_UINT", DXGI_FORMAT_R32_UINT, 4, &zeros_4, &want_r32),
+            ("R16_UINT", DXGI_FORMAT_R16_UINT, 2, &zeros_2, &want_r16_packed),
+        ];
+        for &(label, format, elem_bytes, zeros, want) in &cases {
+            let views = [
+                View::Buffer {
+                    data: &input_4x4,
+                    stride: super::host::Stride::Raw,
+                },
+                View::TypedUav {
+                    data: zeros,
+                    format,
+                    elem_bytes,
+                },
+            ];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud.clone()))],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
+            assert_eq!(
+                out[0].as_slice(),
+                want,
+                "{backend} {label}: buffer_store_format_xyzw mismatch"
+            );
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0` with `idxen` or `offen` and an immediate
 /// byte offset (soffset: the constant 0). (victory-dev D1)
 const fn mubuf_at(op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool, offen: bool, offset: u32) -> [u32; 2] {
