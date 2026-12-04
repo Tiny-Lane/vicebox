@@ -102,6 +102,45 @@ pub static D16_BITS_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 #[path = "float64.rs"]
 mod float64;
 
+/// Forward tracking of explicit 16-bit float rounding mode writes (`MODE[3:2]`).
+#[path = "round16.rs"]
+mod round16;
+
+/// Maximum finite float value representable in `R11G11B10_FLOAT` (also safely
+/// below `R16G16B16A16_FLOAT`'s 65504.0). Clamping pixel float exports prevents
+/// bright HDR values from overflowing 16-bit/packed float targets to `+Inf`,
+/// which downstream post-processing turns into NaN black blobs.
+const HDR_EXPORT_MAX: f32 = 65024.0;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_VMEM_ALIGN4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HDR_CLAMP` (default on; `=0` off): clamp pixel float colour exports
+/// to `[-65024.0, 65024.0]` with an integer-bit NaN->0 guard.
+fn hdr_clamp_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_VMEM_ALIGN4` (default on; `=0` off): clear the two low byte-address
+/// bits on dword-or-wider non-typed `buffer_load_*`/`buffer_store_*` per RDNA2
+/// DWORD alignment mode.
+fn vmem_align4_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VMEM_ALIGN4.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
+}
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -645,6 +684,8 @@ struct Lower<'a> {
     rq_active: HashMap<usize, Option<V>>,
     /// `dim:CUBE` image sites viewing a `TextureCubeArray` (`kind = 9`).
     cube_arrays: HashSet<Site>,
+    /// Active 16-bit float rounding mode tracked from explicit `MODE[3:2]` writes.
+    f16_round: round16::Round16Mode,
 }
 
 /// What the lowering keeps per console lane, for the paired form ([`with_paired_lanes`]): each
@@ -725,6 +766,8 @@ pub(super) const CHOSEN: Why = "a descriptor chosen by control flow";
 
 #[path = "lower_lds.rs"]
 mod lower_lds;
+#[cfg(test)]
+pub(crate) use lower_lds::lower_lds_tests;
 #[path = "lower_integer.rs"]
 mod lower_integer;
 
@@ -1235,6 +1278,7 @@ impl<'a> Lower<'a> {
             } else {
                 cs.lds_bytes() / 4
             };
+            s.title_lds_dwords = s.lds_dwords;
             if waves > 1 {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
                 // first where it takes all a host group has (32 KiB)
@@ -1255,6 +1299,7 @@ impl<'a> Lower<'a> {
             } else {
                 cs.lds_bytes() / 4
             };
+            s.title_lds_dwords = s.lds_dwords;
             let has_live_wide = x
                 .st
                 .wide
@@ -1450,6 +1495,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -1634,6 +1680,7 @@ impl<'a> Lower<'a> {
             rq_handles: HashMap::new(),
             rq_active: HashMap::new(),
             cube_arrays: cube_array::detect_cube_array_sites(p, x.res),
+            f16_round: round16::Round16Mode::Default,
         }
     }
 
@@ -2488,6 +2535,7 @@ impl<'a> Lower<'a> {
         }
         let mut primitive_phis = Vec::new();
         let mut primitive_tails = vec![None; if self.s.mesh.is_some() { p.blocks.len() } else { 0 }];
+        let round16_entries = round16::analyze_block_entries(p);
         for &b in &order {
             if self.rq_plan.skipped_blocks.contains(&b) {
                 continue;
@@ -2534,6 +2582,9 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.lds_last = None;
+            self.f16_round = round16_entries
+                .as_ref()
+                .map_or(round16::Round16Mode::Default, |entries| entries[b]);
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 if self.twin.is_some() {
@@ -2541,12 +2592,19 @@ impl<'a> Lower<'a> {
                 } else {
                     self.inst(b, i)?;
                 }
+                if round16_entries.is_some() {
+                    self.f16_round = round16::step_mode(&p.blocks[b].insts[i], self.f16_round);
+                }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         if self.twin.is_some() {
                             self.paired_section_inst(b, j, i);
                         } else {
                             self.section_inst(b, j, i);
+                        }
+                        if round16_entries.is_some() {
+                            self.f16_round =
+                                round16::step_mode(&p.blocks[b].insts[j], self.f16_round);
                         }
                     }
                     i = end;
@@ -4388,6 +4446,57 @@ impl<'a> Lower<'a> {
         let tie = self.s.m.bin(c, Bin::And, tie, odd);
         let up = self.s.m.bin(c, Bin::Or, nearer, tie);
         self.s.m.select(c, up, hi, lo)
+    }
+
+    /// Converts `f` to an f16 value in the low 16 bits, honoring any explicit
+    /// `MODE[3:2]` rounding mode (`s_round_mode` / `s_setreg_*`).
+    fn round_f32_to_f16(&mut self, f: V, prefer_nearest: bool) -> V {
+        match self.f16_round {
+            round16::Round16Mode::Explicit(0) => self.f16_nearest(f),
+            round16::Round16Mode::Explicit(3) => self.f16_toward_zero(f),
+            _ if prefer_nearest => self.f16_nearest(f),
+            _ => self.s.op(
+                self.cur,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[f],
+            ),
+        }
+    }
+
+    /// Clamps a pixel float colour export to `[-65024.0, 65024.0]` and maps NaN
+    /// to `0.0` using integer-bit comparison (immune to fast-math NaN folding).
+    fn clamp_hdr_export(&mut self, f: V) -> V {
+        let c = self.cur;
+        let lo_bound = self.s.m.f32((-HDR_EXPORT_MAX).to_bits());
+        let hi_bound = self.s.m.f32(HDR_EXPORT_MAX.to_bits());
+        let zero = self.s.m.f32(0);
+        let clamped_lo = self.binary(35, f, lo_bound);
+        let clamped = self.binary(36, clamped_lo, hi_bound);
+        let bits = self.as_int(f);
+        let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs_bits = self.s.m.bin(c, Bin::And, bits, abs_mask);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs_bits, inf_bits);
+        self.s.m.select(c, is_nan, zero, clamped)
+    }
+
+    /// Clears the two low bits of a byte address for dword-or-wider VMEM ops,
+    /// folding statically aligned constants without emitting extra IR.
+    fn mask_dword_align(&mut self, off: V) -> V {
+        if let Some(k) = self.s.m.int_value(off) {
+            let raw = k as u32;
+            let aligned = raw & !3u32;
+            return if aligned == raw {
+                off
+            } else {
+                self.s.m.i32(aligned)
+            };
+        }
+        let mask = self.s.m.i32(!3u32);
+        self.s.m.bin(self.cur, Bin::And, off, mask)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -9316,11 +9425,9 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
+                // Honor explicit MODE[3:2] rounding mode into the low half.
                 let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
+                let r = self.round_f32_to_f16(a, false);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -9925,11 +10032,7 @@ impl<'a> Lower<'a> {
             // (NVIDIA's does), one step of the last place lower where the two differ.
             // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
             // ([`f16_nearest_on`]), which costs a dozen instructions per result.
-            let h = if f16_nearest_on() {
-                l.f16_nearest(f)
-            } else {
-                l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            };
+            let h = l.round_f32_to_f16(f, f16_nearest_on());
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -12302,6 +12405,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if !typed && format.is_none() && vmem_align4_on() {
+            // In RDNA2 DWORD alignment mode, dword-or-wider raw and structured
+            // buffer accesses ignore the two low bits of the final byte offset.
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.mask_dword_align(off);
+        }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
@@ -12776,7 +12890,15 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let x = if target {
+                if hdr_clamp_on() {
+                    self.clamp_hdr_export(x)
+                } else {
+                    self.nan_guard(x, true)
+                }
+            } else {
+                x
+            };
             let mut args = vec![
                 self.s.m.i32(sig),
                 self.s.m.i32(0),
