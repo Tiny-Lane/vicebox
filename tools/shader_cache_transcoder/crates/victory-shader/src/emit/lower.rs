@@ -563,6 +563,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Statically proven constant trip counts by loop header IR block, used as
+    /// a lower bound on the stage TDR cap so constant loops never abort early.
+    static_trips: HashMap<usize, u32>,
     /// The program tests rays against tree nodes (`image_bvh*`): its loops
     /// are cut at [`TRACE_LOOP_LIMIT`].
     traces: bool,
@@ -666,7 +669,11 @@ mod lower_integer;
 
 #[path = "lane_analysis.rs"]
 mod lane_analysis;
-pub(super) use lane_analysis::{branches_around, needs_every_lane, take_needs};
+#[path = "trips.rs"]
+mod trips;
+pub(super) use lane_analysis::{
+    branches_around, needs_every_lane, per_lane_loop_branches, set_needs, take_needs,
+};
 use lane_analysis::{all_lane_blocks, lane_constant_masks, lane_scalars, lane_uniform, lds_meetings, meeting_mode, need};
 
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
@@ -1495,6 +1502,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            static_trips: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             abort: None,
             twin: paired.then(Box::default),
@@ -2303,6 +2311,7 @@ impl<'a> Lower<'a> {
             });
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
+        self.static_trips = trips::constant_trips(p, &self.rpo);
         for &b in &order {
             let header = p.blocks[b]
                 .preds
@@ -4723,12 +4732,29 @@ impl<'a> Lower<'a> {
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
             return Ok(self.s.op(c, name, Attr::NoUnwind, self.s.t.i1, code, &[pair]));
         }
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
-            // The host's waves are the console's: the wave's own answer. The lanes that are
-            // elsewhere have no bit set, as on the console, so "some lane" needs no one but
-            // the lanes here, and "every lane's bit is clear" is true of the others anyway.
+        let host_local = self.x.st.host_wide.contains(&b);
+        if host_local
+            || (self.exchange.is_none()
+                && self.halves.is_none()
+                && self.console_lanes
+                && self.mask_data == MaskData::Console)
+        {
+            // Either a host-wave-local loop branch (keeps each 32-lane host wave converged
+            // without cross-half barriers) or a shader whose host wave already equals the
+            // console wave: evaluate directly with a host wave ballot.
             let c = self.cur;
-            let mine = self.boolean(when, c)?;
+            let mut mine = self.boolean(when, c)?;
+            if host_local
+                && let Some(active) = self.partial_active
+            {
+                mine = if any {
+                    self.s.m.bin(c, Bin::And, mine, active)
+                } else {
+                    let one = self.s.m.bool(true);
+                    let inactive = self.s.m.bin(c, Bin::Xor, active, one);
+                    self.s.m.bin(c, Bin::Or, mine, inactive)
+                };
+            }
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -10875,6 +10901,72 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // A single bit-assembled 32-bit word replicated across all four channels
+            // (e.g. R9G9B9E5 packed into R32_UINT) must be stored via textureStore.i32
+            // so NaN-like bit patterns are preserved bit-exact on NVIDIA hardware.
+            if !*d16
+                && let Some(word) = self.packed_store_word(inst, reg)
+            {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            // A d16 image store whose packed VGPRs come from 16-bit integer operations
+            // writes zero- or sign-extended 16-bit integers rather than f16 values.
+            if *d16
+                && let Some(signed) = self.d16_integer_store_kind(inst, reg)
+            {
+                let k16 = self.s.m.i32(16);
+                let low_mask = self.s.m.i32(0xFFFF);
+                let mut ivals = Vec::with_capacity(4);
+                for k in 0..4u8 {
+                    let v = inst.read(Reg::V(reg + k / 2)).ok_or("image store data")?;
+                    let mut x = self.i32_of(v)?;
+                    if k % 2 == 1 {
+                        x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
+                    }
+                    let ext = if signed {
+                        let up = self.s.m.bin(self.cur, Bin::Shl, x, k16);
+                        self.s.m.bin(self.cur, Bin::AShr, up, k16)
+                    } else {
+                        self.s.m.bin(self.cur, Bin::And, x, low_mask)
+                    };
+                    ivals.push(ext);
+                }
+                let comp = if signed { 0x404 } else { 0x405 };
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, comp))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend(ivals);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut vals = Vec::new();
             let mut origin = Vec::new();
             for k in 0..4u8 {
@@ -11477,6 +11569,136 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Finds the instruction defining `v`, using `def_block` for O(1) lookup.
+    fn writer_inst(&self, v: Value) -> Option<&'a Inst> {
+        let &b = self.def_block.get(&v)?;
+        self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == v))
+    }
+
+    /// Traces `v` backwards through plain `v_mov_b32` VGPR copies.
+    fn unwrap_vgpr_copies(&self, mut v: Value) -> Value {
+        for _ in 0..8 {
+            let Some(w) = self.writer_inst(v) else {
+                return v;
+            };
+            let Fields::Valu(f) = &w.fields else {
+                return v;
+            };
+            if w.name() != "v_mov_b32"
+                || f.abs != 0
+                || f.neg != 0
+                || f.sdwa.is_some()
+                || f.dpp.is_some()
+            {
+                return v;
+            }
+            match f.src.first() {
+                Some(&Operand::Vector { reg, .. }) => match w.read(Reg::V(reg)) {
+                    Some(prev) if prev != v => v = prev,
+                    _ => return v,
+                },
+                _ => return v,
+            }
+        }
+        v
+    }
+
+    /// Returns the common bit-assembled 32-bit word if an `image_store` writes
+    /// the same bitfield-constructed VGPR across all four channels `reg..reg+4`.
+    fn packed_store_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        const BIT_PACK_OPS: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        let first = self.unwrap_vgpr_copies(inst.read(Reg::V(reg))?);
+        for ch in 1..4u8 {
+            if self.unwrap_vgpr_copies(inst.read(Reg::V(reg + ch))?) != first {
+                return None;
+            }
+        }
+        let writer = self.writer_inst(first)?;
+        BIT_PACK_OPS.contains(&writer.name()).then_some(first)
+    }
+
+    /// Classifies whether a `d16` `image_store`'s packed data VGPRs (`reg`, `reg+1`)
+    /// come from unambiguous 16-bit integer producers (`Some(true)` = signed,
+    /// `Some(false)` = unsigned). Normalized/float producers return `None`.
+    fn d16_integer_store_kind(&self, inst: &Inst, reg: u8) -> Option<bool> {
+        const UNSIGNED_16: [&str; 14] = [
+            "v_cvt_pk_u16_u32",
+            "v_cvt_u16_f16",
+            "v_add_nc_u16",
+            "v_sub_nc_u16",
+            "v_subrev_nc_u16",
+            "v_mul_lo_u16",
+            "v_min_u16",
+            "v_max_u16",
+            "v_pk_add_u16",
+            "v_pk_sub_u16",
+            "v_pk_mul_lo_u16",
+            "v_pk_min_u16",
+            "v_pk_max_u16",
+            "v_mad_u16",
+        ];
+        const SIGNED_16: [&str; 12] = [
+            "v_cvt_pk_i16_i32",
+            "v_cvt_i16_f16",
+            "v_min_i16",
+            "v_max_i16",
+            "v_pk_min_i16",
+            "v_pk_max_i16",
+            "v_pk_add_i16",
+            "v_pk_sub_i16",
+            "v_pk_mul_lo_i16",
+            "v_mad_i16",
+            "v_ashrrev_i16",
+            "v_pk_ashrrev_i16",
+        ];
+        let classify = |v: Value| -> Option<bool> {
+            let root = self.unwrap_vgpr_copies(v);
+            let name = self.writer_inst(root)?.name();
+            if UNSIGNED_16.contains(&name) {
+                Some(false)
+            } else if SIGNED_16.contains(&name) {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        let is_zero = |v: Value| -> bool {
+            let root = self.unwrap_vgpr_copies(v);
+            let Some(w) = self.writer_inst(root) else {
+                return false;
+            };
+            if w.name() != "v_mov_b32" {
+                return false;
+            }
+            let Fields::Valu(f) = &w.fields else {
+                return false;
+            };
+            matches!(
+                f.src.first(),
+                Some(Operand::Const(128) | Operand::Literal(0))
+            )
+        };
+        let v0 = inst.read(Reg::V(reg))?;
+        let v1 = inst.read(Reg::V(reg + 1))?;
+        match (classify(v0), classify(v1)) {
+            (Some(s0), Some(s1)) if s0 == s1 => Some(s0),
+            (Some(s0), None) if is_zero(v1) => Some(s0),
+            (None, Some(s1)) if is_zero(v0) => Some(s1),
+            _ => None,
+        }
     }
 
     /// Whether a `dim:CUBE` face operand encodes `face_idx + 8 * array_slice`
@@ -12644,13 +12866,21 @@ impl<'a> Lower<'a> {
         // loops (4096) — preventing cold/uninitialized loops (such as
         // `CS_CloudMultiScatteringCache`'s 10,000-step cap) from stalling the
         // GPU while staying well below TDR timeouts.
-        let limit = match super::loop_limit() {
+        let stage_cap = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 8,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             // (portB: soldsawn's ray-walk cap, a speed change, `VICTORY_TRACE_LOOP_LIMIT=1`)
             LOOP_LIMIT if self.traces && super::base_switch("VICTORY_TRACE_LOOP_LIMIT") => TRACE_LOOP_LIMIT,
             LOOP_LIMIT => 1 << 12,
             named => named,
+        };
+        let limit = if super::loop_limit() == LOOP_LIMIT {
+            match self.static_trips.get(&to) {
+                Some(&trip) => stage_cap.max(trip.saturating_add(1)),
+                None => stage_cap,
+            }
+        } else {
+            stage_cap
         };
         let limit = self.s.m.i32(limit);
         self.counters
@@ -12706,51 +12936,62 @@ impl<'a> Lower<'a> {
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
         let st = self.x.st;
-        while let Some((v, b, i)) = self.pending_masks.pop() {
-            let phi = &p.blocks[b].phis[i];
-            let offset = p.blocks[b].offset;
-            let args = st
-                .phi_masks
-                .get(&phi.value)
-                .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
-                incoming.push((x, qb));
+        let drain_pending_masks = |this: &mut Self| -> Result<(), Stop> {
+            while let Some((v, b, i)) = this.pending_masks.pop() {
+                let phi = &p.blocks[b].phis[i];
+                let offset = p.blocks[b].offset;
+                let args = st
+                    .phi_masks
+                    .get(&phi.value)
+                    .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+                let mut incoming = Vec::new();
+                for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                    let Some(qb) = this.tail[q] else { continue };
+                    let qb = this.edges.get(&(q, b)).copied().unwrap_or(qb);
+                    let x = this.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                    incoming.push((x, qb));
+                }
+                this.s.m.set_phi(v, incoming);
             }
-            self.s.m.set_phi(v, incoming);
-        }
-        // A join that only another join reads is read wherever that one is. Left
-        // unmarked, a value without a DXIL form coming into it became zero without a
-        // word (the looked-up tint of the material resolve programs, whose size
-        // computation had no value, was zero in every lane that way).
-        // shortcut: only with `VICTORY_STRICT_JOINS` set (the offline pack
-        // listing sets it to count them): 40 programs that translate today
-        // stop by name with it (vehicle paint pixel shaders at "the first
-        // half of an interpolation", foliage mesh shaders); until those are
-        // lowered they keep drawing with that zero.
+            Ok(())
+        };
+        drain_pending_masks(self)?;
+        // Propagate liveness transitively through chained phis so intermediate joins
+        // always materialize lazy barycentrics, root user data, lane-mask ballots,
+        // scc_some flags, and FIRST_HALF interpolation retries instead of silently
+        // substituting 0/false. Remaining unlowered errors on transitive non-mask
+        // phis stay gated by `VICTORY_STRICT_JOINS` so foliage MS shaders do not
+        // regress while vehicle paint PS and chained mask loops resolve cleanly.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
-            self.read_phis.iter().copied().collect()
-        } else {
-            Vec::new()
-        };
+        let mut live_phis = self.read_phis.clone();
+        let mut work: Vec<Value> = live_phis.iter().copied().collect();
         while let Some(v) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                if self.phi_at.contains_key(&a) && live_phis.insert(a) {
                     work.push(a);
+                }
+            }
+        }
+        if strict {
+            self.read_phis = live_phis.clone();
+        } else if self.twin.is_some() {
+            // In paired-lane lowering every per-lane branch is wave-wide, so chained
+            // lane-mask phis always have an exact ballot form and must never drop to 0.
+            for &v in &live_phis {
+                if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
+                    self.read_phis.insert(v);
                 }
             }
         }
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
+            let live = live_phis.contains(&phi.value);
+            let strict_phi = self.read_phis.contains(&phi.value);
             // A join of numbers with dead registers (`dead`): the paths that bring those
             // never read the result, so they bring zero. Not for a join that is itself a
             // lane mask (a ballot gives that one as data).
@@ -12767,7 +13008,7 @@ impl<'a> Lower<'a> {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
-                if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
+                if live && !self.vals.contains_key(&arg) {
                     let _ = self.lazy_barycentric(arg);
                     // A root parameter nothing read before the join (user
                     // data is loaded on first use, in the entry block).
@@ -12789,13 +13030,14 @@ impl<'a> Lower<'a> {
                     // a stack with its node numbers): the mask comes as the number it is, the
                     // ballot of its lanes where it is written.
                     (Some(Val::Missing(_)) | None, false)
-                        if self.read_phis.contains(&phi.value)
+                        if live
                             && self.mask_data == MaskData::Console
                             && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) if strict_phi => return Err(Stop::Retry(phi.value, why)),
+                            Err(_) => self.s.m.i32(0),
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -12806,31 +13048,42 @@ impl<'a> Lower<'a> {
                     // console has the skipped code's SCC. So the branch must be one the wave
                     // takes together; else its region is named for `emit`'s retry to widen it.
                     (Some(Val::Missing(_)) | None, true)
-                        if self.read_phis.contains(&phi.value)
+                        if live
                             && self.mask_data == MaskData::Console
                             && st.scc_some.contains_key(&arg) =>
                     {
-                        let per_lane = !st.wide.contains(&q)
+                        let not_whole_wave = !st.wide.contains(&q)
+                            || (st.host_wide.contains(&q)
+                                && (!self.console_lanes || self.exchange.is_some()));
+                        let per_lane = not_whole_wave
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
+                            if strict_phi {
+                                for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                                    need(other);
+                                }
+                                return Err(Stop::Retry(phi.value, LANE_MASK));
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            self.s.m.bool(false)
+                        } else {
+                            match self.scc_some(arg) {
+                                Ok(x) => x,
+                                Err(why) if strict_phi => return Err(Stop::Retry(phi.value, why)),
+                                Err(_) => self.s.m.bool(false),
+                            }
                         }
                     }
-                    (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
-                    }
-                    (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
+                    (Some(Val::Missing(why)), _) if live && why == FIRST_HALF => {
                         return Err(Stop::Retry(phi.value, why));
                     }
-                    _ if self.read_phis.contains(&phi.value) => {
+                    (Some(Val::Bit(_)), false) if strict_phi => {
+                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                    }
+                    (Some(Val::Missing(why)), _) if strict_phi => {
+                        return Err(Stop::Retry(phi.value, why));
+                    }
+                    _ if strict_phi => {
                         return Err(Stop::Retry(phi.value, "a join of mismatched values"));
                     }
                     _ if bit => self.s.m.bool(false),
@@ -12840,6 +13093,9 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        // Materializing chained lane-mask/scc_some phis above can create new
+        // Atom::Phi mask joins via `boolean`; fill them before finishing.
+        drain_pending_masks(self)?;
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }

@@ -1,13 +1,13 @@
 //! Trace scalar and vector address expressions to resource roots and byte offsets.
 
-use super::{Address, CODE, MEMORY, RAW, Sum, Term, Tracer};
+use super::{Address, CODE, Known, MEMORY, RAW, Site, Sum, Term, Tracer};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Reg, Value};
 use crate::native::{HwStage, RootType};
 
 impl<'a> Tracer<'a> {
-    fn sum(&self, t: Term) -> Sum {
-        let v = match t {
+    fn sum_known(&self, t: Term, known: Option<&Known>) -> Sum {
+        let mut v = match t {
             Term::Const(c) => {
                 return Sum {
                     base: None,
@@ -17,6 +17,12 @@ impl<'a> Tracer<'a> {
             }
             Term::Value(v) => v,
         };
+        for _ in 0..64 {
+            let Some(old) = self.skipped_vgpr(v, known) else {
+                break;
+            };
+            v = old;
+        }
         let dynamic = Sum {
             base: None,
             offset: 0,
@@ -44,7 +50,7 @@ impl<'a> Tracer<'a> {
         // `s_getpc_b64` its own offset in the code as its value, so the join is the
         // byte in the code whichever table a path took ([`Self::address`] adds no
         // base to it).
-        if let Some(pc) = self.code_join(v) {
+        if let Some(pc) = self.code_join_known(v, known) {
             return Sum {
                 base: Some(pc),
                 offset: 0,
@@ -60,15 +66,21 @@ impl<'a> Tracer<'a> {
         // `read_first_lane` a first-lane read of an index alone stays the
         // computed term ([`Self::first_lane_offset`]).
         if let Some(lane) = self.first_lane(v) {
-            let per_lane = self.sum(self.vorigin(lane));
+            let lane_known = self.defs[v.0 as usize].and_then(|s| self.site_known(s));
+            let per_lane =
+                self.sum_known(self.vorigin_known(lane, lane_known.as_ref()), lane_known.as_ref());
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
                 per_lane
             } else {
                 dynamic
             };
         }
-        if let Some([a, b, c]) = self.vadd3(v) {
-            let (x, y, z) = (self.sum(a), self.sum(b), self.sum(c));
+        if let Some([a, b, c]) = self.vadd3_known(v, known) {
+            let (x, y, z) = (
+                self.sum_known(a, known),
+                self.sum_known(b, known),
+                self.sum_known(c, known),
+            );
             let bases = usize::from(x.base.is_some())
                 + usize::from(y.base.is_some())
                 + usize::from(z.base.is_some());
@@ -84,8 +96,8 @@ impl<'a> Tracer<'a> {
             }
             return dynamic;
         }
-        if let Some((shifted, shift_amt, addend)) = self.lshl_add(v) {
-            let mut acc = self.sum(addend);
+        if let Some((shifted, shift_amt, addend)) = self.lshl_add_known(v, known) {
+            let mut acc = self.sum_known(addend, known);
             match (shifted, shift_amt) {
                 (Term::Const(val), Term::Const(amt)) => {
                     acc.offset = acc.offset.wrapping_add(val.wrapping_shl(amt & 31));
@@ -112,11 +124,11 @@ impl<'a> Tracer<'a> {
         let Some([a, b]) = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
             .map(|(_, t)| t)
-            .or_else(|| self.vadd(v))
+            .or_else(|| self.vadd_known(v, known))
         else {
             return dynamic;
         };
-        let (x, y) = (self.sum(a), self.sum(b));
+        let (x, y) = (self.sum_known(a, known), self.sum_known(b, known));
         if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
             return dynamic;
         }
@@ -141,7 +153,10 @@ impl<'a> Tracer<'a> {
     }
 
     /// `v_add3_u32` writing `v`: `src0 + src1 + src2`.
-    fn vadd3(&self, v: Value) -> Option<[Term; 3]> {
+    fn vadd3_known(&self, v: Value, known: Option<&Known>) -> Option<[Term; 3]> {
+        if !self.runs_value(v, known) {
+            return None;
+        }
         let inst = self.def(v)?;
         let Fields::Valu(f) = &inst.fields else {
             return None;
@@ -159,15 +174,15 @@ impl<'a> Tracer<'a> {
             return None;
         }
         Some([
-            self.vterm(inst, f.src.first()?)?,
-            self.vterm(inst, f.src.get(1)?)?,
-            self.vterm(inst, f.src.get(2)?)?,
+            self.vterm_known(inst, f.src.first()?, known)?,
+            self.vterm_known(inst, f.src.get(1)?, known)?,
+            self.vterm_known(inst, f.src.get(2)?, known)?,
         ])
     }
 
     /// Fused shift-and-add (`s_lshl1..4_add_u32` or `v_lshl_add_u32`) writing `v`:
     /// `(shifted << shift_amt) + addend`.
-    fn lshl_add(&self, v: Value) -> Option<(Term, Term, Term)> {
+    fn lshl_add_known(&self, v: Value, known: Option<&Known>) -> Option<(Term, Term, Term)> {
         let inst = self.def(v)?;
         if let Some(k) = match inst.name() {
             "s_lshl1_add_u32" => Some(1u32),
@@ -178,6 +193,9 @@ impl<'a> Tracer<'a> {
         } {
             let (_, [src0, src1]) = self.sop2(v, &[inst.name()])?;
             return Some((src0, Term::Const(k), src1));
+        }
+        if !self.runs_value(v, known) {
+            return None;
         }
         let Fields::Valu(f) = &inst.fields else {
             return None;
@@ -195,9 +213,9 @@ impl<'a> Tracer<'a> {
             return None;
         }
         Some((
-            self.vterm(inst, f.src.first()?)?,
-            self.vterm(inst, f.src.get(1)?)?,
-            self.vterm(inst, f.src.get(2)?)?,
+            self.vterm_known(inst, f.src.first()?, known)?,
+            self.vterm_known(inst, f.src.get(1)?, known)?,
+            self.vterm_known(inst, f.src.get(2)?, known)?,
         ))
     }
 
@@ -207,17 +225,17 @@ impl<'a> Tracer<'a> {
     /// (the title's fog reconstruction reads its sample offsets from
     /// one of two tables, by the sample's number; refused, the lit frame was
     /// multiplied by a fog transmittance nothing had written).
-    fn code_join(&self, v: Value) -> Option<Value> {
+    fn code_join_known(&self, v: Value, known: Option<&Known>) -> Option<Value> {
         let (b, i) = self.phis[v.0 as usize]?;
         let mut base = None;
         for &a in &self.p.blocks[b].phis[i].args {
-            let Term::Value(x) = self.vorigin(a) else {
+            let Term::Value(x) = self.vorigin_known(a, known) else {
                 return None;
             };
             if x == v {
                 continue;
             }
-            let pc = self.code_base(x, 4)?;
+            let pc = self.code_base_known(x, 4, known)?;
             base = base.or(Some(pc));
         }
         base
@@ -246,14 +264,15 @@ impl<'a> Tracer<'a> {
 
     /// The `s_getpc_b64` low dword among the terms `v` adds up (`depth`
     /// additions deep; joins are not followed).
-    fn code_base(&self, v: Value, depth: u32) -> Option<Value> {
+    fn code_base_known(&self, v: Value, depth: u32, known: Option<&Known>) -> Option<Value> {
         if self.getpc(v).is_some() {
             return Some(v);
         }
         // Computed in VGPRs and taken from the first lane.
         if let Some(lane) = self.first_lane(v) {
-            return match self.vorigin(lane) {
-                Term::Value(x) => self.code_base(x, depth),
+            let lane_known = self.defs[v.0 as usize].and_then(|s| self.site_known(s));
+            return match self.vorigin_known(lane, lane_known.as_ref()) {
+                Term::Value(x) => self.code_base_known(x, depth, lane_known.as_ref()),
                 Term::Const(_) => None,
             };
         }
@@ -263,9 +282,9 @@ impl<'a> Tracer<'a> {
         let terms = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
             .map(|(_, t)| t)
-            .or_else(|| self.vadd(v))?;
+            .or_else(|| self.vadd_known(v, known))?;
         terms.into_iter().find_map(|t| match t {
-            Term::Value(x) => self.code_base(x, depth - 1),
+            Term::Value(x) => self.code_base_known(x, depth - 1, known),
             Term::Const(_) => None,
         })
     }
@@ -310,7 +329,10 @@ impl<'a> Tracer<'a> {
 
     /// The operands of a VALU addition (`v_add_co_u32`, `v_add_nc_u32`)
     /// writing `v`, through VGPR copies of scalars.
-    fn vadd(&self, v: Value) -> Option<[Term; 2]> {
+    fn vadd_known(&self, v: Value, known: Option<&Known>) -> Option<[Term; 2]> {
+        if !self.runs_value(v, known) {
+            return None;
+        }
         let inst = self.def(v)?;
         let Fields::Valu(f) = &inst.fields else {
             return None;
@@ -329,31 +351,59 @@ impl<'a> Tracer<'a> {
             return None;
         }
         Some([
-            self.vterm(inst, f.src.first()?)?,
-            self.vterm(inst, f.src.get(1)?)?,
+            self.vterm_known(inst, f.src.first()?, known)?,
+            self.vterm_known(inst, f.src.get(1)?, known)?,
         ])
     }
 
     /// The origin of a VALU operand.
-    fn vterm(&self, inst: &Inst, op: &Operand) -> Option<Term> {
+    fn vterm_known(&self, inst: &Inst, op: &Operand, known: Option<&Known>) -> Option<Term> {
         match *op {
-            Operand::Vector { reg, .. } => Some(self.vorigin(inst.read(Reg::V(reg))?)),
+            Operand::Vector { reg, .. } => {
+                Some(self.vorigin_known(inst.read(Reg::V(reg))?, known))
+            }
             op => self.term(inst, &op),
         }
     }
 
-    /// A VGPR value's origin through `v_mov_b32` copies.
-    pub(super) fn vorigin(&self, v: Value) -> Term {
-        if let Some(inst) = self.def(v)
-            && inst.name() == "v_mov_b32"
-            && let Fields::Valu(f) = &inst.fields
-            && f.abs == 0
-            && f.neg == 0
-            && f.sdwa.is_none()
-            && f.dpp.is_none()
-            && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
-        {
-            return t;
+    /// A VGPR value's origin through `v_mov_b32` copies, skipping guarded VGPR
+    /// writes that active lanes in `known` cannot execute and stopping at
+    /// partially guarded writes.
+    pub(super) fn vorigin_known(&self, mut v: Value, known: Option<&Known>) -> Term {
+        for _ in 0..64 {
+            if let Some(old) = self.skipped_vgpr(v, known) {
+                v = old;
+                continue;
+            }
+            if !self.runs_value(v, known) {
+                return Term::Value(v);
+            }
+            if let Some(inst) = self.def(v)
+                && inst.name() == "v_mov_b32"
+                && let Fields::Valu(f) = &inst.fields
+                && f.abs == 0
+                && f.neg == 0
+                && f.sdwa.is_none()
+                && f.dpp.is_none()
+                && let Some(src) = f.src.first()
+            {
+                match *src {
+                    Operand::Vector { reg, .. } => {
+                        if let Some(prev) = inst.read(Reg::V(reg))
+                            && prev != v
+                        {
+                            v = prev;
+                            continue;
+                        }
+                    }
+                    op => {
+                        if let Some(t) = self.term(inst, &op) {
+                            return t;
+                        }
+                    }
+                }
+            }
+            break;
         }
         self.origin(v)
     }
@@ -377,11 +427,13 @@ impl<'a> Tracer<'a> {
     /// pair.
     pub(super) fn flat_address(
         &self,
+        site: Site,
         inst: &Inst,
         addr: Option<&Operand>,
         saddr: Option<&Operand>,
         offset: i16,
     ) -> Result<Address, &'static str> {
+        let known = self.site_known(site);
         let Some(&Operand::Vector { reg, .. }) = addr else {
             return Err("a global address not in VGPRs");
         };
@@ -393,19 +445,23 @@ impl<'a> Tracer<'a> {
                     return Err("an address not in SGPRs");
                 };
                 let v = inst.read(Reg::V(reg)).ok_or("a global address")?;
-                let mut extra = self.sum(self.vorigin(v));
+                let mut extra =
+                    self.sum_known(self.vorigin_known(v, known.as_ref()), known.as_ref());
                 if extra.base.is_some() {
                     return Err("an offset from a root parameter");
                 }
                 extra.offset = extra.offset.wrapping_add(off);
-                self.address(lo, hi, extra)
+                self.address_known(lo, hi, extra, known.as_ref())
             }
             _ => {
-                let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v));
+                let word = |k| {
+                    inst.read(Reg::V(reg + k))
+                        .map(|v| self.vorigin_known(v, known.as_ref()))
+                };
                 let (Some(lo), Some(hi)) = (word(0), word(1)) else {
                     return Err("a global address");
                 };
-                self.address(
+                self.address_known(
                     lo,
                     hi,
                     Sum {
@@ -413,6 +469,7 @@ impl<'a> Tracer<'a> {
                         offset: off,
                         dynamic: None,
                     },
+                    known.as_ref(),
                 )
             }
         }
@@ -421,6 +478,17 @@ impl<'a> Tracer<'a> {
     /// The address `lo` and `hi` hold, plus `extra` (an instruction's
     /// immediate and offset register).
     pub(super) fn address(&self, lo: Term, hi: Term, extra: Sum) -> Result<Address, &'static str> {
+        let known = self.at.get().and_then(|s| self.site_known(s));
+        self.address_known(lo, hi, extra, known.as_ref())
+    }
+
+    fn address_known(
+        &self,
+        lo: Term,
+        hi: Term,
+        extra: Sum,
+        known: Option<&Known>,
+    ) -> Result<Address, &'static str> {
         // The high half as the lanes that read through the address hold
         // it, where that is a constant or what a register held on entry
         // (the code clears a table address's high half inside a branch
@@ -430,7 +498,7 @@ impl<'a> Tracer<'a> {
             Term::Value(v) if self.inputs[v.0 as usize].is_some() => Term::Value(v),
             _ => hi,
         };
-        let s = self.sum(lo);
+        let s = self.sum_known(lo, known);
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
         }
@@ -438,12 +506,14 @@ impl<'a> Tracer<'a> {
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
-            if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, Term::Value(h))) {
+            if !self.high_half_known(hi, high, known)
+                && !high.is_some_and(|h| self.carried_known(hi, Term::Value(h), known))
+            {
                 return Err("an address with an untracked high half");
             }
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
-            let joined = s.dynamic.is_some_and(|d| self.code_join(d).is_some());
+            let joined = s.dynamic.is_some_and(|d| self.code_join_known(d, known).is_some());
             let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
             return Ok(Address {
                 param: CODE,
@@ -469,7 +539,9 @@ impl<'a> Tracer<'a> {
         // root descriptor) is taken as the carry of that term (offsets < 4 GB).
         let dynamic = s.dynamic.or(extra.dynamic);
         let want_hi = high.map_or(Term::Const(0), Term::Value);
-        if !self.high_half(hi, high) && !(dynamic.is_some() && self.carried(hi, want_hi)) {
+        if !self.high_half_known(hi, high, known)
+            && !(dynamic.is_some() && self.carried_known(hi, want_hi, known))
+        {
             return Err("an address with an untracked high half");
         }
         Ok(Address {
@@ -482,16 +554,19 @@ impl<'a> Tracer<'a> {
     /// `hi` is `high` (0 for a table/heap), possibly plus a carry of 0
     /// (scalar `s_addc_u32` or vector `v_add_co_ci_u32`, including through
     /// `v_readfirstlane_b32`).
-    fn high_half(&self, hi: Term, high: Option<Value>) -> bool {
+    fn high_half_known(&self, hi: Term, high: Option<Value>, known: Option<&Known>) -> bool {
         let want = high.map_or(Term::Const(0), Term::Value);
         let zero = Term::Const(0);
-        let is_zero_carry = |t: Term| -> bool {
+        let is_zero_carry = |t: Term, k: Option<&Known>| -> bool {
             let Term::Value(v) = t else { return false };
             if self
                 .sop2(v, &["s_addc_u32"])
                 .is_some_and(|(_, [a, b])| (a == want && b == zero) || (b == want && a == zero))
             {
                 return true;
+            }
+            if !self.runs_value(v, k) {
+                return false;
             }
             let Some(inst) = self.def(v) else {
                 return false;
@@ -500,21 +575,24 @@ impl<'a> Tracer<'a> {
                 return false;
             };
             if inst.name() == "v_add_co_ci_u32" && f.src.len() >= 2 {
-                if let (Some(a), Some(b)) = (self.vterm(inst, &f.src[0]), self.vterm(inst, &f.src[1]))
-                {
+                if let (Some(a), Some(b)) = (
+                    self.vterm_known(inst, &f.src[0], k),
+                    self.vterm_known(inst, &f.src[1], k),
+                ) {
                     return (a == want && b == zero) || (b == want && a == zero);
                 }
             }
             false
         };
-        if hi == want || is_zero_carry(hi) {
+        if hi == want || is_zero_carry(hi, known) {
             return true;
         }
         if let Term::Value(v) = hi
             && let Some(lane) = self.first_lane(v)
         {
-            let origin = self.vorigin(lane);
-            return origin == want || is_zero_carry(origin);
+            let lane_known = self.defs[v.0 as usize].and_then(|s| self.site_known(s));
+            let origin = self.vorigin_known(lane, lane_known.as_ref());
+            return origin == want || is_zero_carry(origin, lane_known.as_ref());
         }
         false
     }
@@ -523,11 +601,17 @@ impl<'a> Tracer<'a> {
     /// SGPR, a `getpc` high dword, or `0` for a heap/table): `s_addc_u32` or
     /// `v_add_co_ci_u32` with `want` as an operand (possibly through phis or
     /// `v_readfirstlane_b32`).
-    fn carried(&self, hi: Term, want: Term) -> bool {
-        self.carried_in(hi, want, 8)
+    fn carried_known(&self, hi: Term, want: Term, known: Option<&Known>) -> bool {
+        self.carried_in_known(hi, want, 8, known)
     }
 
-    fn carried_in(&self, hi: Term, want: Term, depth: u32) -> bool {
+    fn carried_in_known(
+        &self,
+        hi: Term,
+        want: Term,
+        depth: u32,
+        known: Option<&Known>,
+    ) -> bool {
         if hi == want {
             return true;
         }
@@ -535,12 +619,12 @@ impl<'a> Tracer<'a> {
         if depth == 0 {
             return false;
         }
-        // A join ([`Self::code_join`]): every path carries into the base's high half.
+        // A join ([`Self::code_join_known`]): every path carries into the base's high half.
         if let Some((b, i)) = self.phis[v.0 as usize] {
             let allow_code = matches!(want, Term::Value(_));
             let high_of = |t: Term| self.is_high(t, want) || (allow_code && self.code_high(t));
             return self.p.blocks[b].phis[i].args.iter().all(|&a| {
-                let t = self.vorigin(a);
+                let t = self.vorigin_known(a, known);
                 if t == Term::Value(v) || high_of(t) {
                     return true;
                 }
@@ -548,11 +632,19 @@ impl<'a> Tracer<'a> {
                     return false;
                 };
                 // Computed in VGPRs and taken from the first lane.
-                let x = match self.first_lane(x).map(|lane| self.vorigin(lane)) {
-                    Some(Term::Value(y)) => y,
-                    Some(Term::Const(c)) => return Term::Const(c) == want,
-                    None => x,
+                let (x, k_owned) = if let Some(lane) = self.first_lane(x) {
+                    let lk = self.defs[x.0 as usize].and_then(|s| self.site_known(s));
+                    match self.vorigin_known(lane, lk.as_ref()) {
+                        Term::Value(y) => (y, lk),
+                        Term::Const(c) => return Term::Const(c) == want,
+                    }
+                } else {
+                    (x, None)
                 };
+                let eff_k = k_owned.as_ref().or(known);
+                if !self.runs_value(x, eff_k) {
+                    return false;
+                }
                 let Some(inst) = self.def(x) else {
                     return false;
                 };
@@ -562,14 +654,24 @@ impl<'a> Tracer<'a> {
                 inst.name() == "v_add_co_ci_u32"
                     && f.src[..2.min(f.src.len())]
                         .iter()
-                        .any(|o| self.vterm(inst, o).is_some_and(high_of))
+                        .any(|o| self.vterm_known(inst, o, eff_k).is_some_and(high_of))
             });
         }
         if let Some(lane) = self.first_lane(v) {
-            return self.carried_in(self.vorigin(lane), want, depth - 1);
+            let lane_known = self.defs[v.0 as usize].and_then(|s| self.site_known(s));
+            return self.carried_in_known(
+                self.vorigin_known(lane, lane_known.as_ref()),
+                want,
+                depth - 1,
+                lane_known.as_ref(),
+            );
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried_in(a, want, depth - 1) || self.carried_in(b, want, depth - 1);
+            return self.carried_in_known(a, want, depth - 1, known)
+                || self.carried_in_known(b, want, depth - 1, known);
+        }
+        if !self.runs_value(v, known) {
+            return false;
         }
         let Some(inst) = self.def(v) else {
             return false;
@@ -578,9 +680,10 @@ impl<'a> Tracer<'a> {
             return false;
         };
         inst.name() == "v_add_co_ci_u32"
-            && f.src[..2.min(f.src.len())]
-                .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried_in(t, want, depth - 1)))
+            && f.src[..2.min(f.src.len())].iter().any(|o| {
+                self.vterm_known(inst, o, known)
+                    .is_some_and(|t| self.carried_in_known(t, want, depth - 1, known))
+            })
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -616,11 +719,13 @@ impl<'a> Tracer<'a> {
 
     pub(super) fn smem_address(
         &self,
+        site: Site,
         inst: &Inst,
         base: &Operand,
         offset: i32,
         soffset: &Operand,
     ) -> Result<Address, &'static str> {
+        let known = self.site_known(site);
         let Operand::Scalar { code, .. } = *base else {
             return Err("an address not in SGPRs");
         };
@@ -628,15 +733,16 @@ impl<'a> Tracer<'a> {
         let (Some(lo), Some(hi)) = (word(0), word(1)) else {
             return Err("an address not in SGPRs");
         };
-        let mut extra = self.sum(
+        let mut extra = self.sum_known(
             self.term(inst, soffset)
                 .ok_or("an unknown offset operand")?,
+            known.as_ref(),
         );
         if extra.base.is_some() {
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
-        self.address(lo, hi, extra)
+        self.address_known(lo, hi, extra, known.as_ref())
     }
 
 }

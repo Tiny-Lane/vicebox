@@ -265,7 +265,26 @@ pub fn builder_bounds() -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+/// Default shader optimization pass mask (`63`: `WIDE=0`, `HOIST=0`).
+pub const DEFAULT_SHADER_OPT: u32 = bitcode::opt::DEFAULT;
+/// Shader optimization bit enabling wide 4-dword raw loads (`64`, off by default).
+pub const SHADER_OPT_WIDE: u32 = bitcode::opt::WIDE;
+/// Shader optimization bit enabling cross-block/loop-invariant hoisting (`128`, off by default).
+pub const SHADER_OPT_HOIST: u32 = bitcode::opt::HOIST;
+
+static SHADER_OPT_OVERRIDE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Overrides `VICTORY_SHADER_OPT` for subsequent translations in this process.
+pub fn set_shader_opt(mask: u32) {
+    SHADER_OPT_OVERRIDE.store(mask & bitcode::opt::ALL, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn shader_opt() -> u32 {
+    let over = SHADER_OPT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if over != u32::MAX {
+        return over;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
         let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
@@ -889,37 +908,24 @@ fn emit_forms(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
-        // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, target Scarlett build) are of that shape too: groups of 64,
-        // an LDS read and write in one lane-branch region, so no other form translates
-        // them on 32-lane hosts and their dispatches were dropped (no volumetric light
-        // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
-        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
-                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
-                    | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
-            );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
-        // A single guest wave can iterate an active-lane loop until both host
-        // halves have finished. The precise latch and convergence conditions
-        // for the driver compute route are checked by widen().
-        let driver_loop = wide_option.is_none()
-            && c.part(FourCC::DXIL).is_none()
-            && c.part(FourCC::ACCC).is_some()
-            && matches!(&original, Err(ShaderError::Unsupported { what, .. })
-                if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        let single_wave_group = matches!(
+            native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
+        );
+        let wide_policy = match wide_option.as_deref() {
+            Some(v) if v == "1" => Some(WidenPolicy::All),
+            Some(_) => None,
+            None if c.part(FourCC::DXIL).is_none()
+                && c.part(FourCC::ACCC).is_some()
+                && matches!(&original, Err(ShaderError::Unsupported { what, .. })
+                    if *what == lower::DIVERGENT_MASK_EXCHANGE) =>
+            {
+                Some(WidenPolicy::ActiveLoopLatch)
+            }
+            None if single_wave_group => Some(WidenPolicy::SafeSingleWave),
+            None => None,
+        };
         // Where an approximate form below translates the program, the paired form
         // ([`paired`]) is tried first: it runs each console wave as one host wave and gives
         // what the console's 64 lanes compute, at no barrier but the entry's; the approximate
@@ -965,16 +971,12 @@ fn emit_forms(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
-                    // (portB) cool_fox turns this barrier form on by itself for two archived
-                    // kernels and the driver's active-lane loops; with
-                    // `VICTORY_WAVE_PAIRS_FIRST=1` the paired form (exact, no barriers inside
-                    // loops) is tried first for them and the wave-wide form stays their
-                    // fallback. Unset (default) or an explicit `VICTORY_WAVE_WIDE=1`:
-                    // cool_fox's order.
+                if let Some(policy) = wide_policy {
+                    // Prefer paired lanes (exact, zero in-loop barriers) before wave-wide
+                    // barrier widening unless the caller explicitly forced VICTORY_WAVE_WIDE=1.
                     if wide_option.is_none() && pairs_on() && pairs_first() {
                         let again = paired(c, native, p, io, res);
-                        report("paired lanes, before cool_fox's wave-wide default", &again);
+                        report("paired lanes, before wave-wide fallback", &again);
                         if done(&again) {
                             PAIRED_BEFORE_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return again;
@@ -987,7 +989,7 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop);
+                        let again = widen(c, native, base, why, policy);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again;
@@ -1080,7 +1082,13 @@ fn emit_forms(
                         && !(native.wave64 && lower::host_max_wave() == 32)))
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
+            let again = widen(
+                c,
+                native,
+                p,
+                std::env::var_os("VICTORY_WAVE_WHY").is_some(),
+                WidenPolicy::All,
+            );
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1174,6 +1182,99 @@ fn split_choices(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidenPolicy {
+    /// Widen any required per-lane branch (explicit `VICTORY_WAVE_WIDE=1` or native wave32).
+    All,
+    /// Driver active-lane loop latch (`s_andn2_wrexec_b64` + `s_cbranch_scc1`).
+    ActiveLoopLatch,
+    /// Deadlock-free widening for single-wave64 groups (`threads == 64`): only forward
+    /// branches whose enclosing natural loops have uniform or already-wide exits/back-edges.
+    SafeSingleWave,
+}
+
+/// Checks whether widening `more` in a 64-thread single-console-wave group is deadlock-free:
+/// every newly widened branch must be a forward branch, and every natural loop containing any
+/// branch in `more` must have uniform or already cross-half-wide exits and back-edges.
+fn safe_single_wave_widen(
+    p: &ir::Program,
+    st: &structure::Structured,
+    wide: &std::collections::HashSet<usize>,
+    more: &[usize],
+) -> bool {
+    let n = p.blocks.len().min(st.exits.len());
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (idx, &b) in order.iter().enumerate() {
+        rpo[b] = idx;
+    }
+    for &b in more {
+        if b >= n || rpo[b] == usize::MAX {
+            return false;
+        }
+        let ir::Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            return false;
+        };
+        if rpo[taken] <= rpo[b] || rpo[not_taken] <= rpo[b] {
+            return false;
+        }
+    }
+    for h in 0..n {
+        if rpo[h] == usize::MAX {
+            continue;
+        }
+        let latches: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| q < n && rpo[q] != usize::MAX && rpo[q] >= rpo[h])
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = latches;
+        while let Some(cur) = stack.pop() {
+            if cur >= n || body[cur] {
+                continue;
+            }
+            body[cur] = true;
+            for &pred in &p.blocks[cur].preds {
+                if pred < n && !body[pred] && rpo[pred] != usize::MAX {
+                    stack.push(pred);
+                }
+            }
+        }
+        if !more.iter().any(|&b| b < n && body[b]) {
+            continue;
+        }
+        for x in 0..n {
+            if !body[x] {
+                continue;
+            }
+            let ir::Exit::Branch { taken, not_taken } = p.blocks[x].exit else {
+                continue;
+            };
+            let is_back = taken == h || not_taken == h;
+            let is_exit = taken >= n || !body[taken] || not_taken >= n || !body[not_taken];
+            if !is_back && !is_exit {
+                continue;
+            }
+            let whole_wide = wide.contains(&x) && !st.host_wide.contains(&x);
+            let uniform = matches!(
+                st.exits[x],
+                structure::LaneExit::Branch { when, .. }
+                    if st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_)))
+            );
+            if !whole_wide && !uniform {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1186,7 +1287,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
-    active_loop_only: bool,
+    policy: WidenPolicy,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -1249,28 +1350,43 @@ fn widen(
             }
             return r;
         }
-        if active_loop_only {
-            // Only a single backward branch on the SCC just set by
-            // s_andn2_wrexec_b64. This instruction restricts EXEC to the
-            // unfinished lanes. The guest repeats the loop if *either*
-            // half still has work, while individual vector writes retain
-            // their EXEC predicates.
-            let [latch] = more.as_slice() else {
-                return r;
-            };
-            let block = &p.blocks[*latch];
-            let [.., update, branch] = block.insts.as_slice() else {
-                return r;
-            };
-            if !wide.is_empty()
-                || update.name() != "s_andn2_wrexec_b64"
-                || branch.name() != "s_cbranch_scc1"
-                || !matches!(
-                    block.exit,
-                    ir::Exit::Branch { taken, not_taken } if taken <= *latch && not_taken > *latch
-                )
-            {
-                return r;
+        match policy {
+            WidenPolicy::All => {}
+            WidenPolicy::ActiveLoopLatch => {
+                // Only a single backward branch on the SCC just set by
+                // s_andn2_wrexec_b64. This instruction restricts EXEC to the
+                // unfinished lanes. The guest repeats the loop if *either*
+                // half still has work, while individual vector writes retain
+                // their EXEC predicates.
+                let [latch] = more.as_slice() else {
+                    return r;
+                };
+                let block = &p.blocks[*latch];
+                let [.., update, branch] = block.insts.as_slice() else {
+                    return r;
+                };
+                if !wide.is_empty()
+                    || update.name() != "s_andn2_wrexec_b64"
+                    || branch.name() != "s_cbranch_scc1"
+                    || !matches!(
+                        block.exit,
+                        ir::Exit::Branch { taken, not_taken } if taken <= *latch && not_taken > *latch
+                    )
+                {
+                    return r;
+                }
+            }
+            WidenPolicy::SafeSingleWave => {
+                if !safe_single_wave_widen(p, &st, &wide, &more) {
+                    if why {
+                        eprintln!(
+                            "WAVE64-WIDE rejected by SafeSingleWave policy (wide={}, more={:?})",
+                            wide.len(),
+                            more
+                        );
+                    }
+                    return r;
+                }
             }
         }
         wide.extend(more);
@@ -1328,8 +1444,50 @@ fn paired(
     lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
 }
 
+/// Whether per-lane branches inside natural loops are kept host-wave-wide so early
+/// loop exits do not split a host wave before post-loop wave operations.
+/// Controlled by `VICTORY_LOOPS_WAVE` (`0`: off, `1`: always on; default: on for
+/// Wave64 compute programs lowered on a 32-lane host).
+fn loops_wave(native: &NativeProgram) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let setting = *MODE.get_or_init(|| std::env::var_os("VICTORY_LOOPS_WAVE").map(|v| v != "0"));
+    setting.unwrap_or(
+        native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32,
+    )
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    if loops_wave(native) && st.host_wide.is_empty() {
+        let loop_brs = lower::per_lane_loop_branches(p, st);
+        if !loop_brs.is_empty()
+            && let Ok(st_host) = structure::structure_wide_host(p, &st.wide, &loop_brs)
+        {
+            let saved_needs = lower::take_needs();
+            let host_res = emit_program_plain(c, native, p, &st_host, io, res);
+            if matches!(&host_res, Ok((_, w)) if *w != Some(64)) {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!(
+                        "WAVE-LOOPS {} per-lane loop branches kept host-wave-wide",
+                        loop_brs.len()
+                    );
+                }
+                return host_res;
+            }
+            lower::set_needs(saved_needs);
+        }
+    }
+    emit_program_plain(c, native, p, st, io, res)
+}
+
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1603,7 +1761,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -4234,5 +4392,163 @@ mod barycentric_tests {
         assert_eq!(u16::from_le_bytes([psv[16], psv[17]]), 128);
         assert_eq!(u16::from_le_bytes([psv[18], psv[19]]), 128);
         validate(&linked);
+    }
+
+    #[test]
+    fn default_shader_opt_constants_disable_wide_and_hoist() {
+        assert_eq!(DEFAULT_SHADER_OPT, 63);
+        assert_eq!(DEFAULT_SHADER_OPT & SHADER_OPT_WIDE, 0);
+        assert_eq!(DEFAULT_SHADER_OPT & SHADER_OPT_HOIST, 0);
+    }
+
+    #[test]
+    fn host_wide_loop_branches_and_safe_single_wave_policy() {
+        // Loop with a per-lane exit branch inside the loop body:
+        //   B0: s_mov_b32 s0, 0 -> jump B1
+        //   B1 (header):
+        //     v_cmp_lt_u32 vcc, v0, s0
+        //     s_and_saveexec_b64 s[4:5], vcc
+        //     s_cbranch_execz +2  (per-lane exit out of loop to B3)
+        //   B2 (body):
+        //     s_add_i32 s0, s0, 1
+        //     s_cmp_lt_u32 s0, 4
+        //     s_cbranch_scc1 -5   (uniform back edge to B1)
+        //   B3: s_endpgm
+        let words: [u32; 9] = [
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x7D82_0000, // v_cmp_lt_u32 vcc, v0, s0
+            0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0003, // s_cbranch_execz +3 (to s_endpgm)
+            0x8100_8100, // s_add_i32 s0, s0, 1
+            0xBF0A_8400, // s_cmp_lt_u32 s0, 4
+            0xBF85_FFFA, // s_cbranch_scc1 -6 (back to v_cmp_lt_u32)
+            0xBF81_0000, // s_endpgm
+            0xBF81_0000,
+        ];
+        let code: Vec<u8> = words[..8].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 4).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let loop_brs = lower::per_lane_loop_branches(&p, &st);
+        assert!(
+            !loop_brs.is_empty(),
+            "per-lane branch inside natural loop must be detected"
+        );
+        let st_host =
+            crate::structure::structure_wide_host(&p, &std::collections::HashSet::new(), &loop_brs)
+                .unwrap();
+        assert_eq!(st_host.host_wide, loop_brs);
+        assert!(loop_brs.iter().all(|b| st_host.wide.contains(b)));
+
+        // SafeSingleWave must reject widening a branch inside a loop that has a
+        // per-lane exit branch, and must reject widening any backward latch.
+        let latch = p
+            .blocks
+            .iter()
+            .position(|b| matches!(b.exit, crate::ir::Exit::Branch { taken, .. } if taken == 1))
+            .unwrap();
+        let empty = std::collections::HashSet::new();
+        assert!(
+            !safe_single_wave_widen(&p, &st, &empty, &[latch]),
+            "backward latch must never be widened under SafeSingleWave"
+        );
+        let br = *loop_brs.iter().next().unwrap();
+        assert!(
+            !safe_single_wave_widen(&p, &st, &empty, &[br]),
+            "branch inside loop with per-lane exit must be rejected under SafeSingleWave"
+        );
+    }
+
+    #[test]
+    fn packed_and_d16_int_image_stores_use_integer_texture_store() {
+        let build_cs = |body: &[u32]| -> HostShader {
+            let mut words = vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0380, // v_mov_b32 v0, 0
+                0x7E02_0380, // v_mov_b32 v1, 0
+            ];
+            words.extend_from_slice(body);
+            words.push(0xBF81_0000); // s_endpgm
+            let native = crate::native::NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![crate::native::RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 1 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let bytes = crate::dxbc::build(&[]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            validate(&shader);
+            shader
+        };
+
+        // 1) Packed 32-bit word (v_or_b32) replicated across v2..v5 -> textureStore.i32
+        let packed_shader = build_cs(&[
+            0x3804_00FF,
+            0x7F80_0001, // v_or_b32 v2, 0x7f800001, v0 (NaN-like bit pattern)
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7E08_0302, // v_mov_b32 v4, v2
+            0x7E0A_0302, // v_mov_b32 v5, v2
+            0xF020_0F08,
+            0x0002_0200, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf dim:2D unorm
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&packed_shader.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureStore.i32"),
+                "packed 32-bit bitfield store must use textureStore.i32:\n{ir_txt}"
+            );
+            assert!(
+                !ir_txt.contains("dx.op.textureStore.f32"),
+                "packed 32-bit bitfield store must not use textureStore.f32"
+            );
+        }
+
+        // 2) d16 16-bit integer store (v_add_nc_u16 + zero v3) -> textureStore.i32, no legacyF16ToF32
+        let d16_int_shader = build_cs(&[
+            0xD703_0002,
+            0x0002_0100, // v_add_nc_u16 v2, v0, v0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xF020_0F08,
+            0x8002_0200, // image_store v[2:3], v[0:1], s[8:15] dmask:0xf dim:2D unorm d16
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&d16_int_shader.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureStore.i32"),
+                "d16 integer image_store must use textureStore.i32:\n{ir_txt}"
+            );
+            assert!(
+                !ir_txt.contains("legacyF16ToF32"),
+                "d16 integer image_store must not run legacyF16ToF32"
+            );
+        }
     }
 }

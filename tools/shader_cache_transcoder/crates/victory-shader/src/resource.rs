@@ -305,7 +305,7 @@ pub fn track(
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
                     let address = t
-                        .smem_address(inst, base, *offset, soffset)
+                        .smem_address(site, inst, base, *offset, soffset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
@@ -317,7 +317,7 @@ pub fn track(
                     ..
                 } if inst.name().starts_with("global_") => {
                     let address = t
-                        .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                        .flat_address(site, inst, addr.as_ref(), saddr.as_ref(), *offset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
@@ -802,7 +802,7 @@ impl<'a> Tracer<'a> {
                         soffset,
                         ..
                     } => self
-                        .smem_address(inst, base, *offset, soffset)
+                        .smem_address(*load, inst, base, *offset, soffset)
                         .is_ok_and(|a| a.dynamic.is_none()),
                     _ => false,
                 }
@@ -1078,7 +1078,7 @@ impl<'a> Tracer<'a> {
             return None;
         };
         self.read_first_lane.set(true);
-        let address = self.smem_address(inst, base, *offset, soffset);
+        let address = self.smem_address(load, inst, base, *offset, soffset);
         self.read_first_lane.set(false);
         match self.origin(address.ok()?.dynamic?) {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
@@ -1114,9 +1114,10 @@ impl<'a> Tracer<'a> {
 
     /// `t` through VGPR copies (of VGPRs or of scalars) and copies.
     fn lane_term(&self, mut t: Term) -> Term {
+        let known = self.at.get().and_then(|site| self.site_known(site));
         for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
-            let next = self.vorigin(v);
+            let next = self.vorigin_known(v, known.as_ref());
             if next == t {
                 break;
             }
@@ -1182,6 +1183,48 @@ impl<'a> Tracer<'a> {
             Operand::Vector { reg, .. } => Some(Term::Value(inst.read(Reg::V(reg))?)),
             op => self.term(inst, &op),
         }
+    }
+
+    /// Predicates known to hold for every lane actively executing `site`.
+    pub(super) fn site_known(&self, site: Site) -> Option<Known> {
+        let lanes = self.lanes?;
+        let mut known = vec![(lanes.reach[site.0], true)];
+        if let Some(&Some(guard)) = lanes.guards.get(site.0).and_then(|g| g.get(site.1)) {
+            known.push((guard, true));
+        }
+        Some(known)
+    }
+
+    /// Whether every lane satisfying `known` that reaches `v`'s defining
+    /// instruction executes it rather than preserving the prior VGPR value.
+    pub(super) fn runs_value(&self, v: Value, known: Option<&Known>) -> bool {
+        let (Some(known), Some(site)) = (known, self.defs[v.0 as usize]) else {
+            return true;
+        };
+        self.runs(site, known).is_ok()
+    }
+
+    /// If `v` is defined by a guarded VGPR instruction that no lane satisfying
+    /// `known` can execute, returns the prior VGPR value kept by those lanes.
+    pub(super) fn skipped_vgpr(&self, v: Value, known: Option<&Known>) -> Option<Value> {
+        let (Some(known), Some(lanes), Some(site)) = (known, self.lanes, self.defs[v.0 as usize])
+        else {
+            return None;
+        };
+        let &Some(guard) = lanes.guards.get(site.0).and_then(|g| g.get(site.1))? else {
+            return None;
+        };
+        let mut active = known.clone();
+        active.extend([(lanes.reach[site.0], true), (guard, true)]);
+        if self.meet(lanes, &active) {
+            return None;
+        }
+        let inst = self.inst(site);
+        let reg = inst.writes.iter().find(|w| w.1 == v).map(|w| w.0)?;
+        if !matches!(reg, Reg::V(_)) {
+            return None;
+        }
+        inst.read(reg).filter(|&old| old != v)
     }
 
     /// Fails unless every lane in `known` that reaches the vector
@@ -1282,7 +1325,7 @@ impl<'a> Tracer<'a> {
             else {
                 return Err("a global load");
             };
-            self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+            self.flat_address(site, inst, addr.as_ref(), saddr.as_ref(), *offset)
         };
         let (load, first) = sites[0];
         let a0 = address(load)?;
@@ -1728,7 +1771,7 @@ impl<'a> Tracer<'a> {
                     offset,
                     soffset,
                     ..
-                } => self.smem_address(inst, base, *offset, soffset).ok(),
+                } => self.smem_address(site, inst, base, *offset, soffset).ok(),
                 _ => None,
             }
         };
@@ -3524,5 +3567,41 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+
+    #[test]
+    fn guarded_vgpr_write_skipped_by_active_lanes_is_pruned_for_flat_address() {
+        // v2 gets the root table base s0 under full EXEC.
+        // Then EXEC is flipped to `v0 < 16`, where a guarded `v_mov_b32 v2, v1`
+        // overwrites v2 with an unrelated VGPR.
+        // Then EXEC is inverted to `!(v0 < 16)` (disjoint from the overwrite!),
+        // and `global_load_dword v4, v[2:3], off` executes under the inverted EXEC.
+        // Guard pruning must skip the disjoint guarded write and recover the root
+        // table address from the original v2.
+        let code: Vec<u8> = [
+            0x7E04_0200u32, // v_mov_b32 v2, s0 (table base low)
+            0x7E06_0280,    // v_mov_b32 v3, 0  (table base high)
+            0x7D82_0090,    // v_cmp_lt_u32 vcc_lo, 16, v0 (v0 > 16)
+            0xBE84_3C6A,    // s_and_saveexec_b32 s4, vcc_lo (exec = v0 > 16)
+            0x7E04_0301,    // v_mov_b32 v2, v1 (guarded overwrite for v0 > 16 only!)
+            0x8A7E_7E04,    // s_andn2_b32 exec_lo, s4, exec_lo (exec = v0 <= 16, disjoint!)
+            0xDC30_8000,
+            0x047D_0002,    // global_load_dword v4, v[2:3], off
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 16).unwrap();
+        let structured = lanes(&p).expect("structured form");
+        let r = track(&p, &[param(Table, 0, 1)], HwStage::Cs, Some(&structured)).unwrap();
+        assert_eq!(
+            r.scalar.len(),
+            1,
+            "global_load should resolve through disjoint guarded overwrite"
+        );
+        assert_eq!(r.scalar[0].1.param, 0);
+        assert_eq!(r.scalar[0].1.offset, 0);
+        assert_eq!(r.scalar[0].1.dynamic, None);
     }
 }

@@ -1325,19 +1325,22 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let pairs = super::paired(&c, &native, &p, &io, &res);
     let chosen = super::emit(&c, &native, &p, &st, &io, &res);
-    // (as before: the paired form only where no other form takes the program)
+    // Without the paired form on a single-wave64 group, SafeSingleWave still
+    // widens the forward branch wave-wide (exact, distinct from paired).
     let off = super::TEST_PAIRS.replace(Some(false));
-    let approximate = super::emit(&c, &native, &p, &st, &io, &res);
+    let widened = super::emit(&c, &native, &p, &st, &io, &res);
     super::TEST_PAIRS.set(off);
     lower::TEST_HOST_WAVE.set(was);
     let (pairs, wave) = pairs.expect("the paired form");
     assert_eq!(wave, Some(32));
-    let (chosen, approximate) = (chosen.expect("emit"), approximate.expect("an approximate form"));
+    let (chosen, widened) = (chosen.expect("emit"), widened.expect("SafeSingleWave form"));
     assert!(chosen.dxil == pairs.dxil, "emit's choice is not the paired form");
-    assert!(approximate.dxil != pairs.dxil, "without the paired form, emit gives it anyway");
+    assert!(widened.dxil != pairs.dxil, "without the paired form, emit gives it anyway");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = chosen.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
+        let mut copy_w = widened.dxil.clone();
+        v.validate(&mut copy_w).expect("SafeSingleWave DXIL validation failed");
     }
     // the console: every thread stores the OR of the threads below s0, or 0x77 with none
     let want = |s0: u32| -> Vec<u32> {
@@ -1350,11 +1353,11 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
         let Some(got) = run_paired(&chosen, [s0, 0, 0, 0], 256) else { return };
         same_as_console(&got, &want(s0));
     }
-    // each half on its own: with s0 = 10 the upper half took no branch and kept 0x77
-    let Some(halves) = run_paired(&approximate, [10, 0, 0, 0], 256) else { return };
+    // SafeSingleWave fallback also preserves exact console semantics for both halves.
+    let Some(halves) = run_paired(&widened, [10, 0, 0, 0], 256) else { return };
     assert_eq!((want(10)[0], want(10)[4 * 40]), (0x1F, 0x1F));
-    assert_eq!((halves[0], halves[4 * 40]), (0x1F, 0x77), "the approximate form's lanes 0 and 40");
-    eprintln!("ran on the hardware device: the wave's OR past the branch in every lane, not each half's");
+    assert_eq!((halves[0], halves[4 * 40]), (0x1F, 0x1F), "SafeSingleWave lanes 0 and 40");
+    eprintln!("ran on the hardware device: both paired and SafeSingleWave match console bit-for-bit");
 }
 
 /// [`half_sum_program`] in the paired form: each half's tree over its 32 lanes, then the two

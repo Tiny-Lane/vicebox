@@ -66,8 +66,9 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
-        if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
+        let whole_wave = st.wide.contains(&d) && !st.host_wide.contains(&d);
+        if whole_wave || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+            continue; // a whole-wave or uniform branch: every lane of the console wave agrees
         }
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
@@ -109,6 +110,70 @@ pub(in crate::emit) fn needs_every_lane(what: &str) -> bool {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(in crate::emit) fn take_needs() -> Vec<usize> {
     NEEDS.take()
+}
+
+/// Restores the thread-local needs list after an auxiliary lowering attempt is discarded.
+pub(in crate::emit) fn set_needs(blocks: Vec<usize>) {
+    NEEDS.replace(blocks);
+}
+
+/// Per-lane branches inside natural loops that are not already wave-wide and have a known
+/// wave-wide sense ([`Structured::wave_any`]). Keeping these host-wave-wide prevents early
+/// loop exits from splitting a host wave across post-loop wave operations.
+pub(in crate::emit) fn per_lane_loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+    let n = p.blocks.len().min(st.exits.len());
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (idx, &b) in order.iter().enumerate() {
+        rpo[b] = idx;
+    }
+    let mut in_loop = vec![false; n];
+    for h in 0..n {
+        if rpo[h] == usize::MAX {
+            continue;
+        }
+        let latches: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| q < n && rpo[q] != usize::MAX && rpo[q] >= rpo[h])
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = latches;
+        while let Some(cur) = stack.pop() {
+            if cur >= n || body[cur] {
+                continue;
+            }
+            body[cur] = true;
+            for &pred in &p.blocks[cur].preds {
+                if pred < n && !body[pred] && rpo[pred] != usize::MAX {
+                    stack.push(pred);
+                }
+            }
+        }
+        for (slot, member) in in_loop.iter_mut().zip(body) {
+            *slot |= member;
+        }
+    }
+    let mut out = HashSet::new();
+    for (b, exit) in st.exits.iter().enumerate().take(n) {
+        if !in_loop[b] || st.wide.contains(&b) {
+            continue;
+        }
+        let LaneExit::Branch { when, .. } = *exit else { continue };
+        if st.wave_any.get(b).copied().flatten().is_none() {
+            continue;
+        }
+        if st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+            continue;
+        }
+        out.insert(b);
+    }
+    out
 }
 
 pub(super) fn need(block: usize) {

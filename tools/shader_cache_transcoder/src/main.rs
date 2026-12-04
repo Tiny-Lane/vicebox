@@ -1099,6 +1099,7 @@ fn main() {
     let mut rect_pairs: Option<PathBuf> = None;
     let mut half_views: bool = false;
     let mut bvh_empty_branch: bool = true;
+    let mut shader_opt_arg: Option<u32> = None;
     let mut filter_hashes: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut max_wave: u32 = 32;
@@ -1121,6 +1122,16 @@ fn main() {
             "--rect-pairs" => { i += 1; rect_pairs = Some(PathBuf::from(&args[i])); }
             "--half-views" => { half_views = true; }
             "--no-bvh-empty-branch" => { bvh_empty_branch = false; }
+            "--shader-opt" => {
+                i += 1;
+                let raw = args[i].trim();
+                let parsed = match raw.strip_prefix("0x") {
+                    Some(hex) => u32::from_str_radix(hex, 16),
+                    None => raw.parse::<u32>(),
+                }
+                .expect("valid --shader-opt");
+                shader_opt_arg = Some(parsed);
+            }
             "--filter-hashes" => { i += 1; filter_hashes = Some(PathBuf::from(&args[i])); }
             "--max-wave" => { i += 1; max_wave = args[i].parse().expect("valid --max-wave"); }
             "--rdna" => { rdna = true; }
@@ -1142,7 +1153,7 @@ fn main() {
 
     if out_dir.as_os_str().is_empty() || inputs.is_empty() {
         eprintln!(
-            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--rect-gs] [--rect-pairs <tsv>] [--half-views] [--no-bvh-empty-branch] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--jobs N] <input_files...>"
+            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--rect-gs] [--rect-pairs <tsv>] [--half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--jobs N] <input_files...>"
         );
         std::process::exit(2);
     }
@@ -1173,6 +1184,12 @@ fn main() {
     emit::set_raw_views(raw_views_base);
     emit::set_half_views(half_views);
     emit::set_bvh_empty_branch(bvh_empty_branch);
+    if let Some(mask) = shader_opt_arg {
+        emit::set_shader_opt(mask);
+    }
+    let active_shader_opt = emit::shader_opt();
+    let opt_wide = (active_shader_opt & emit::SHADER_OPT_WIDE) != 0;
+    let opt_hoist = (active_shader_opt & emit::SHADER_OPT_HOIST) != 0;
 
     let mut target_flags = ((max_wave & 0xFF) << 8)
         | TARGET_FLAG_PRECISE_DIRECT_HEAP
@@ -1232,8 +1249,8 @@ fn main() {
     }
     let scan_secs = t0.elapsed().as_secs_f64();
     println!(
-        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, rect_gs={}, validate={})...",
-        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, rect_gs, validate
+        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, rect_gs={}, shader_opt={} [wide={}, hoist={}], validate={})...",
+        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate
     );
 
     let t1 = Instant::now();
@@ -1639,7 +1656,7 @@ fn main() {
         if records.is_empty() { " (not written; no valid records)" } else { "" });
     let _ = writeln!(&mut report, "Pack size         : {:.2} MiB ({} bytes)", pack_bytes as f64 / (1024.0 * 1024.0), pack_bytes);
     let _ = writeln!(&mut report, "Raw DXIL total    : {:.2} MiB", total_dxil_bytes as f64 / (1024.0 * 1024.0));
-    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, rect_gs={}, validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, rect_gs, validate);
+    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, rect_gs={}, shader_opt={} (wide={}, hoist={}), validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate);
     let _ = writeln!(&mut report, "Timing            : scan={:.2}s, translate={:.2}s ({} threads)", scan_secs, translate_secs, jobs);
     let _ = writeln!(&mut report, "Unique containers : {}", total_n);
     let _ = writeln!(&mut report, "Translated OK     : {} ({:.2}%)", standalone_count, (standalone_count as f64 * 100.0) / total_n.max(1) as f64);
