@@ -109,6 +109,8 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         half_views: Vec::new(),
         direct_heap: result.direct_heap,
         table_access: result.table_access,
+        tlas_bindings: result.tlas_bindings,
+        hw_rt_ray_query: result.hw_rt_ray_query,
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {

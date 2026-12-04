@@ -783,6 +783,8 @@ fn link_bindings_match_includes_direct_heap() {
         half_views: Vec::new(),
         direct_heap: DirectHeapUsage::default(),
         table_access: BTreeMap::from([(0, TABLE_ACCESS_BUFFER_SRV | TABLE_ACCESS_TEXTURE_SRV)]),
+        tlas_bindings: Vec::new(),
+        hw_rt_ray_query: false,
     };
     let mut other = base.clone();
     assert!(link::bindings_match(&base, &other));

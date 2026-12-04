@@ -129,13 +129,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use link::{link_mesh, link_mesh_depth_only, mesh_fits, mesh_output_size};
 pub use sampler::StaticSampler;
+pub use lower::ray_query::{hw_rt, hw_rt_heap_tlas, set_hw_rt};
 pub use lower::{host_settings, set_half_views, set_host_max_wave, set_host_rdna};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_VIEW_ADDRESSES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, SLOT_VIEW_ADDRESSES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -580,6 +581,11 @@ pub struct HostShader {
     /// (`TABLE_ACCESS_{CBV,BUFFER_SRV,TEXTURE_SRV,BUFFER_UAV,TEXTURE_UAV}`)
     /// keyed by root parameter slot after bitcode optimization.
     pub table_access: std::collections::BTreeMap<u8, u8>,
+    /// Synthetic root SRV TLAS bindings for SM 6.6 `RayQuery`:
+    /// `(tlas_slot 230..=241, table_root_slot, table_dword)`.
+    pub tlas_bindings: Vec<(u8, u8, u32)>,
+    /// Whether this shader lifted at least one BVH traversal loop to SM 6.6 `RayQuery`.
+    pub hw_rt_ray_query: bool,
 }
 
 impl HostShader {
@@ -730,14 +736,20 @@ fn emit_any(
 ) -> Result<HostShader, ShaderError> {
     let r = emit_forms(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that no form above gives
-    // the host (it still asks for 64-lane waves, or does not translate): once more in the
+    // the host (it still asks for 64-lane waves, or does not translate), OR a BVH program
+    // that fell back to non-HW-RT software traversal in `emit_forms`: once more in the
     // paired form, each console wave run by one host wave (`paired`; `VICTORY_WAVE_PAIRS=0`
     // turns it off).
+    let has_bvh = lower::ray_query::hw_rt()
+        && p.blocks
+            .iter()
+            .any(|blk| blk.insts.iter().any(|i| i.name().starts_with("image_bvh")));
     let refused = match &r {
         Ok((_, wave)) => *wave == Some(64),
         Err(e) => matches!(e, ShaderError::Unsupported { .. }),
     };
-    if refused
+    let prefer_paired_hwrt = has_bvh && matches!(&r, Ok((shader, _)) if !shader.hw_rt_ray_query);
+    if (refused || prefer_paired_hwrt)
         && native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
@@ -746,12 +758,19 @@ fn emit_any(
         let again = paired(c, native, p, io, res);
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
             match &again {
-                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired lanes: wave {wave:?}"),
+                Ok((sh, wave)) => {
+                    eprintln!(
+                        "WAVE64-RETRY paired lanes: wave {wave:?} hw_rt={}",
+                        sh.hw_rt_ray_query
+                    )
+                }
                 Err(e) => eprintln!("WAVE64-RETRY paired lanes: {e}"),
             }
         }
         if let Ok((shader, _)) = again {
-            return Ok(shader);
+            if refused || shader.hw_rt_ray_query {
+                return Ok(shader);
+            }
         }
     }
     r.map(|(shader, _)| shader)
@@ -1595,6 +1614,8 @@ fn emit_program_plain(
         half_views: l.half_views,
         direct_heap: l.direct_heap,
         table_access: l.table_access,
+        tlas_bindings: l.tlas_bindings,
+        hw_rt_ray_query: l.hw_rt_ray_query,
     };
     Ok((shader, wave_size))
 }
@@ -2454,6 +2475,8 @@ mod tests {
             half_views: Vec::new(),
             direct_heap: super::DirectHeapUsage::default(),
             table_access: Default::default(),
+            tlas_bindings: Vec::new(),
+            hw_rt_ray_query: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2469,6 +2492,8 @@ mod tests {
                 half_views: Vec::new(),
                 direct_heap: super::DirectHeapUsage::default(),
                 table_access: Default::default(),
+            tlas_bindings: Vec::new(),
+            hw_rt_ray_query: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3097,6 +3122,8 @@ mod tests {
             half_views: Vec::new(),
             direct_heap: l.direct_heap,
             table_access: l.table_access,
+            tlas_bindings: l.tlas_bindings,
+            hw_rt_ray_query: l.hw_rt_ray_query,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3253,6 +3280,8 @@ mod tests {
                 half_views: Vec::new(),
                 direct_heap: l.direct_heap,
                 table_access: l.table_access,
+            tlas_bindings: l.tlas_bindings,
+            hw_rt_ray_query: l.hw_rt_ray_query,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3820,6 +3849,8 @@ mod barycentric_tests {
             half_views: Vec::new(),
             direct_heap: DirectHeapUsage::default(),
             table_access: Default::default(),
+            tlas_bindings: Vec::new(),
+            hw_rt_ray_query: false,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

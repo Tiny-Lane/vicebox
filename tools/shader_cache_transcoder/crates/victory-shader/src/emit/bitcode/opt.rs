@@ -109,6 +109,8 @@ pub(crate) struct Usage {
     pub atomic64: bool,
     /// A 64-bit float, as a result or an operand.
     pub doubles: bool,
+    /// SM 6.6 inline raytracing (`RayQuery`).
+    pub raytracing_tier_1_1: bool,
     /// Union of [`Module::heap_origins`] bits on reached instructions.
     pub direct_heap_bits: u8,
     /// Union of [`Module::table_origins`] per root table slot on reached instructions.
@@ -360,6 +362,7 @@ impl Module {
                     && !name.starts_with("calculateLOD")
                     && !name.starts_with("deriv")
                     && !name.starts_with("textureGather")
+                    && !name.starts_with("rayQuery_")
                     && !name.contains("Helper")
             }
             _ => false,
@@ -1971,6 +1974,8 @@ impl Module {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
+                    u.raytracing_tier_1_1 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,

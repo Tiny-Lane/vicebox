@@ -25,6 +25,14 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// SM 6.6 DXR 1.1 `RayQuery` lifting for RDNA2 BVH traversal loops.
+#[path = "ray_query.rs"]
+pub(super) mod ray_query;
+
+/// `TextureCubeArray` vs `TextureCube` classification for `dim:CUBE` image sites.
+#[path = "cube_array.rs"]
+mod cube_array;
+
 /// (fxceless #927 via trustno1 77e13a9) Format loads that move 16-bit halves without the
 /// d16 form, a child module so it shares the emitter's state.
 #[path = "halves.rs"]
@@ -124,6 +132,10 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// Synthetic root SRV TLAS bindings: `(tlas_slot 230..=241, table_slot, table_dword)`.
+    pub tlas_bindings: Vec<(u8, u8, u32)>,
+    /// Whether this shader lifted at least one BVH traversal loop to SM 6.6 `RayQuery`.
+    pub hw_rt_ray_query: bool,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
     /// Exact surviving direct-heap access classes (`ResourceHeap` / `SamplerHeap`).
@@ -246,18 +258,35 @@ pub fn base_reuse() -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let mut tried_hw_rt = false;
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let l = Lower::new(parts, &bad);
+        tried_hw_rt |= l.rq_plan.has_lifted_loops();
+        match l.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
+                    if tried_hw_rt && ray_query::hw_rt() {
+                        if std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|x| x != "0") {
+                            eprintln!("HWRT-FALLBACK retry-loop v={v:?} why={why}");
+                        }
+                        return ray_query::without_hw_rt(|| lower_counted(parts, counted));
+                    }
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
                     });
                 }
             }
-            Err(Stop::Fail(e)) => return Err(e),
+            Err(Stop::Fail(e)) => {
+                if tried_hw_rt && ray_query::hw_rt() {
+                    if std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|x| x != "0") {
+                        eprintln!("HWRT-FALLBACK fail={e:?}");
+                    }
+                    return ray_query::without_hw_rt(|| lower_counted(parts, counted));
+                }
+                return Err(e);
+            }
         }
     }
 }
@@ -587,6 +616,14 @@ struct Lower<'a> {
     drop_in: Vec<bool>,
     drop_out: Vec<bool>,
     drop_prim: Vec<bool>,
+    /// SM 6.6 DXR 1.1 `RayQuery` lifting plan for BVH traversal loops.
+    rq_plan: ray_query::Plan,
+    /// Allocated `RayQuery` handle per lifted query index.
+    rq_handles: HashMap<usize, V>,
+    /// Entry lane-active guard per lifted query index (`None` if unconditionally traced).
+    rq_active: HashMap<usize, Option<V>>,
+    /// `dim:CUBE` image sites viewing a `TextureCubeArray` (`kind = 9`).
+    cube_arrays: HashSet<Site>,
 }
 
 /// What the lowering keeps per console lane, for the paired form ([`with_paired_lanes`]): each
@@ -608,6 +645,8 @@ struct LaneState {
     strides: HashMap<(usize, Site, u8), V>,
     view_addresses: HashMap<(usize, Site), (V, V)>,
     clane: Option<V>,
+    rq_handles: HashMap<usize, V>,
+    rq_active: HashMap<usize, Option<V>>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1113,7 +1152,22 @@ impl<'a> Lower<'a> {
         // (the signatures stay whole while the program is lowered: rows of 16-bit values and
         // the like are found by the elements around them; what is left out goes at the end)
         let (drop_in, drop_out, drop_prim) = super::link::left_out(&x.inputs, &x.outputs, &x.prims);
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
+        let rq_plan = if ray_query::hw_rt() {
+            ray_query::analyze(x)
+        } else {
+            ray_query::Plan::default()
+        };
+        let rq_ref = &rq_plan;
+        let insts = || {
+            p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(i, _)| rq_ref.is_live_site(b, i))
+                    .map(|(_, inst)| inst)
+            })
+        };
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -1129,7 +1183,6 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let mut ticket: Option<u32> = None;
-        let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
         if let StageIo::Cs(cs) = x.native.io
             && paired
         {
@@ -1137,7 +1190,15 @@ impl<'a> Lower<'a> {
             // threads in a row; the caller has checked that the console's waves are full
             let waves = cs.threads.iter().product::<u32>().div_ceil(64);
             s.threads = Some([32 * waves, 1, 1]);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            let has_live_lds = insts().any(|i| {
+                matches!(i.fields, Fields::Ds { .. })
+                    && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+            });
+            s.lds_dwords = if rq_plan.has_lifted_loops() && !has_live_lds {
+                0
+            } else {
+                cs.lds_bytes() / 4
+            };
             if waves > 1 {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
                 // first where it takes all a host group has (32 KiB)
@@ -1149,7 +1210,20 @@ impl<'a> Lower<'a> {
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            let has_live_lds = insts().any(|i| {
+                matches!(i.fields, Fields::Ds { .. })
+                    && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+            });
+            s.lds_dwords = if rq_plan.has_lifted_loops() && !has_live_lds {
+                0
+            } else {
+                cs.lds_bytes() / 4
+            };
+            let has_live_wide = x
+                .st
+                .wide
+                .iter()
+                .any(|b| !rq_plan.skipped_blocks.contains(b) && !rq_plan.by_header.contains_key(b));
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1164,7 +1238,7 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || has_live_wide;
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -1185,7 +1259,7 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                    || has_live_wide;
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -1201,8 +1275,10 @@ impl<'a> Lower<'a> {
                     };
                     if let Some(all) = all_lane_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
-                            blk.insts.iter().all(|inst| {
-                                !lds(inst) || all.get(b).copied().unwrap_or(false)
+                            blk.insts.iter().enumerate().all(|(ii, inst)| {
+                                !rq_plan.is_live_site(b, ii)
+                                    || !lds(inst)
+                                    || all.get(b).copied().unwrap_or(false)
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
@@ -1214,7 +1290,13 @@ impl<'a> Lower<'a> {
                             // (the blocks whose LDS accesses not every lane runs: with the
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                if !all.get(b).copied().unwrap_or(false)
+                                    && blk
+                                        .insts
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(ii, inst)| rq_plan.is_live_site(b, ii) && lds(inst))
+                                {
                                     need(b);
                                 }
                             }
@@ -1503,7 +1585,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             static_trips: HashMap::new(),
-            traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
+            traces: insts().any(|i| i.name().starts_with("image_bvh")),
             abort: None,
             twin: paired.then(Box::default),
             upper: false,
@@ -1512,6 +1594,10 @@ impl<'a> Lower<'a> {
             drop_in,
             drop_out,
             drop_prim,
+            rq_plan,
+            rq_handles: HashMap::new(),
+            rq_active: HashMap::new(),
+            cube_arrays: cube_array::detect_cube_array_sites(p, x.res),
         }
     }
 
@@ -1537,6 +1623,8 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.strides, &mut t.strides);
         std::mem::swap(&mut self.view_addresses, &mut t.view_addresses);
         std::mem::swap(&mut self.clane, &mut t.clane);
+        std::mem::swap(&mut self.rq_handles, &mut t.rq_handles);
+        std::mem::swap(&mut self.rq_active, &mut t.rq_active);
         self.upper = !self.upper;
     }
 
@@ -2304,6 +2392,9 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if self.rq_plan.skipped_blocks.contains(&b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
@@ -2313,6 +2404,9 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`).
         self.static_trips = trips::constant_trips(p, &self.rpo);
         for &b in &order {
+            if self.rq_plan.skipped_blocks.contains(&b) || self.rq_plan.by_header.contains_key(&b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2340,6 +2434,23 @@ impl<'a> Lower<'a> {
         let mut primitive_phis = Vec::new();
         let mut primitive_tails = vec![None; if self.s.mesh.is_some() { p.blocks.len() } else { 0 }];
         for &b in &order {
+            if self.rq_plan.skipped_blocks.contains(&b) {
+                continue;
+            }
+            if let Some(&q_idx) = self.rq_plan.by_header.get(&b) {
+                self.cur = self.block[b].expect("reachable");
+                self.cur_ir = b;
+                if self.twin.is_some() {
+                    self.emit_ray_query(q_idx, false)?;
+                    self.swap_lanes();
+                    let r = self.emit_ray_query(q_idx, true);
+                    self.swap_lanes();
+                    r?;
+                } else {
+                    self.emit_ray_query(q_idx, true)?;
+                }
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             if self.s.mesh.is_some() {
@@ -2447,8 +2558,26 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let mut root_srvs: Vec<u8> = self
+            .s
+            .root_srvs
+            .iter()
+            .chain(self.s.root_tlas.iter())
+            .map(|r| r.0)
+            .collect();
+        root_srvs.sort_unstable();
+        root_srvs.dedup();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let emitted_tlas: HashSet<u8> = self.s.root_tlas.iter().map(|r| r.0).collect();
+        let mut tlas_bindings: Vec<(u8, u8, u32)> = self
+            .rq_plan
+            .tlas_bindings
+            .into_iter()
+            .filter(|&(slot, _, _)| emitted_tlas.contains(&slot))
+            .collect();
+        tlas_bindings.sort_unstable_by_key(|&(slot, _, _)| slot);
+        tlas_bindings.dedup_by_key(|&mut (slot, _, _)| slot);
+        let hw_rt_ray_query = !tlas_bindings.is_empty();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -2463,6 +2592,8 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            tlas_bindings,
+            hw_rt_ray_query,
             half_views,
             direct_heap,
             table_access,
@@ -5421,6 +5552,26 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        if self.rq_plan.eliminated_sites.contains(&(b, i)) {
+            let z = self.s.m.i32(0);
+            for &(reg, w) in &inst.writes {
+                if !matches!(reg, Reg::S(126 | 127) | Reg::Scc) {
+                    self.vals.insert(w, Val::I32(z));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(&k) = self.rq_plan.const_replacements.get(&(b, i)) {
+            let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
+            let val = self.s.m.i32(k);
+            if let Some(&(reg, _)) = inst.writes.first() {
+                self.write(inst, reg, val, guard);
+            }
+            return Ok(());
+        }
+        if let Some(attr) = self.rq_plan.attr_loads.get(&(b, i)).cloned() {
+            return self.emit_attr_load(inst, b, i, &attr);
+        }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -10691,25 +10842,7 @@ impl<'a> Lower<'a> {
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                let cube_array = if name != "image_get_resinfo" {
-                    let offset_word = name.ends_with("_o");
-                    let cmp = name.contains("_c_") || name.ends_with("_c");
-                    let first = usize::from(offset_word)
-                        + usize::from(name.starts_with("image_sample_b"))
-                        + usize::from(cmp);
-                    let deriv_regs = if name.starts_with("image_sample_d") {
-                        if *a16 { 1 } else { 2 }
-                    } else {
-                        0
-                    };
-                    let face_reg_idx = first + 2 * deriv_regs + if *a16 { 1 } else { 2 };
-                    regs.get(face_reg_idx)
-                        .and_then(|&r| inst.read(Reg::V(r)))
-                        .is_some_and(|v| self.is_cube_array_face(v, 8))
-                } else {
-                    false
-                };
-                (if cube_array { 9 } else { 5 }, 3)
+                (if self.cube_arrays.contains(&site) { 9 } else { 5 }, 3)
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -11049,11 +11182,16 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let mut x = if ch == 3 && uav || !present[ch as usize] {
                     one
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
+                if kind == 9 && ch == 2 {
+                    // DXIL reports NumCubes; RDNA2 image_get_resinfo reports total faces (6 * NumCubes).
+                    let six = self.s.m.i32(6);
+                    x = self.s.m.bin(c, Bin::Mul, x, six);
+                }
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -11190,13 +11328,37 @@ impl<'a> Lower<'a> {
                 *o = zero;
             }
             if offset_word && offsets > 0 {
-                let w = addr_val(self, 0)?;
-                for (k, at) in [(0, 26), (1, 18)].into_iter().take(offsets.min(2)) {
-                    // Bits at..at+5 sign-extended: shift up, then down.
-                    let left = self.s.m.i32(at);
-                    let t = self.s.m.bin(c, Bin::Shl, w, left);
-                    let k26 = self.s.m.i32(26);
-                    os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                // Texel offsets are always packed into a full 32-bit VGPR (x: bits 0-5,
+                // y: bits 8-13, z: bits 16-21), even when a16 packs the coordinates.
+                let w = addr_u32(self, 0)?;
+                let n = offsets.min(3);
+                // DXIL requires immediate offsets in -8..=7 for sample ops; when the
+                // offset word is a compile-time constant in range, emit immediates directly.
+                let const_imms = self.s.m.int_value(w).and_then(|val| {
+                    let cw = val as u32;
+                    let mut out = [0i32; 3];
+                    for k in 0..n {
+                        let raw = ((cw >> (8 * k)) & 0x3F) as i32;
+                        let signed = if raw >= 32 { raw - 64 } else { raw };
+                        if !(-8..=7).contains(&signed) {
+                            return None;
+                        }
+                        out[k] = signed;
+                    }
+                    Some(out)
+                });
+                if let Some(imms) = const_imms {
+                    for (k, o) in os.iter_mut().enumerate().take(n) {
+                        *o = self.s.m.i32(imms[k] as u32);
+                    }
+                } else {
+                    for (k, at) in [(0, 26), (1, 18), (2, 10)].into_iter().take(n) {
+                        // Bits at..at+5 sign-extended: shift up, then down.
+                        let left = self.s.m.i32(at);
+                        let t = self.s.m.bin(c, Bin::Shl, w, left);
+                        let k26 = self.s.m.i32(26);
+                        os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                    }
                 }
             }
             let mut args = vec![h, sh];
@@ -11277,27 +11439,6 @@ impl<'a> Lower<'a> {
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
-                    if offset_word {
-                        // DXIL wants immediate offsets in -8..=7 here; the
-                        // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
-                        // offsets computed above (upstream refuses those).
-                        let w = addr_val(self, 0)?;
-                        if let Some(w) = self.s.m.int_value(w) {
-                            let w = w as u32;
-                            let field = |k: usize| {
-                                let x = (w >> (8 * k) & 0x3F) as i32;
-                                if x >= 32 { x - 64 } else { x }
-                            };
-                            let n = offsets.min(2);
-                            if (0..n).all(|k| (-8..=7).contains(&field(k))) {
-                                for (k, o) in os.iter_mut().enumerate().take(n) {
-                                    *o = self.s.m.i32(field(k) as u32);
-                                }
-                            }
-                        }
-                    }
                     args.extend(&os);
                     args.push(clamp);
                     call_sample(self, "sample.f32", 60, &args, &mut gathered)
@@ -11699,78 +11840,6 @@ impl<'a> Lower<'a> {
             (None, Some(s1)) if is_zero(v0) => Some(s1),
             _ => None,
         }
-    }
-
-    /// Whether a `dim:CUBE` face operand encodes `face_idx + 8 * array_slice`
-    /// (a `TextureCubeArray` sample) rather than a plain `TextureCube` face id.
-    fn is_cube_array_face(&self, v: Value, depth: u8) -> bool {
-        if depth == 0 {
-            return false;
-        }
-        let Some(&b) = self.def_block.get(&v) else {
-            return false;
-        };
-        let block = &self.x.p.blocks[b];
-        if let Some(phi) = block.phis.iter().find(|p| p.value == v) {
-            return phi
-                .args
-                .iter()
-                .any(|&a| a != v && self.is_cube_array_face(a, depth - 1));
-        }
-        let Some(inst) = block.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else {
-            return false;
-        };
-        let nm = inst.name();
-        if nm == "v_cubeid_f32" {
-            return false;
-        }
-        if matches!(
-            nm,
-            "v_fma_f32"
-                | "v_fmaak_f32"
-                | "v_fmamk_f32"
-                | "v_fmac_f32"
-                | "v_mad_f32"
-                | "v_madak_f32"
-                | "v_madmk_f32"
-                | "v_mac_f32"
-                | "v_add_f32"
-                | "v_sub_f32"
-                | "v_subrev_f32"
-        ) {
-            return true;
-        }
-        if let Fields::Valu(val) = &inst.fields {
-            if matches!(nm, "v_mov_b32" | "v_cvt_f16_f32" | "v_pack_b32_f16") {
-                return match val.src.first() {
-                    Some(&Operand::Literal(bits)) => {
-                        let f = f32::from_bits(bits);
-                        f.is_finite() && f >= 8.0
-                    }
-                    Some(&Operand::Const(c)) => crate::resource::inline(c).is_some_and(|bits| {
-                        let f = f32::from_bits(bits);
-                        f.is_finite() && f >= 8.0
-                    }),
-                    Some(&Operand::Vector { reg, .. }) => inst
-                        .read(Reg::V(reg))
-                        .is_some_and(|rv| self.is_cube_array_face(rv, depth - 1)),
-                    _ => false,
-                };
-            }
-            if nm == "v_cndmask_b32" {
-                return val.src.iter().take(2).any(|op| match *op {
-                    Operand::Literal(bits) => {
-                        let f = f32::from_bits(bits);
-                        f.is_finite() && f >= 8.0
-                    }
-                    Operand::Vector { reg, .. } => inst
-                        .read(Reg::V(reg))
-                        .is_some_and(|rv| self.is_cube_array_face(rv, depth - 1)),
-                    _ => false,
-                });
-            }
-        }
-        false
     }
 
     /// The direction and cube-array slice a cube sample's face coordinates
@@ -12918,7 +12987,7 @@ impl<'a> Lower<'a> {
         let preds = self.x.p.blocks[to]
             .preds
             .iter()
-            .filter(|&&q| self.block[q].is_some())
+            .filter(|&&q| self.block[q].is_some() || self.rq_plan.is_canonical_exit_pred(q))
             .count();
         // Back edges stay as they are: the exiting block is the latch.
         if preds < 2 || self.rpo[to] <= self.rpo[from] {
@@ -12931,28 +13000,47 @@ impl<'a> Lower<'a> {
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
+        self.fill_phis_filtered(None)
+    }
+
+    pub(super) fn fill_phis_filtered(&mut self, filter: Option<&HashSet<usize>>) -> Result<(), Stop> {
         let p = self.x.p;
         // Lane-mask joins first (what an edge brings may ask for more joins,
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
         let st = self.x.st;
         let drain_pending_masks = |this: &mut Self| -> Result<(), Stop> {
-            while let Some((v, b, i)) = this.pending_masks.pop() {
-                let phi = &p.blocks[b].phis[i];
-                let offset = p.blocks[b].offset;
-                let args = st
-                    .phi_masks
-                    .get(&phi.value)
-                    .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
-                let mut incoming = Vec::new();
-                for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                    let Some(qb) = this.tail[q] else { continue };
-                    let qb = this.edges.get(&(q, b)).copied().unwrap_or(qb);
-                    let x = this.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
-                    incoming.push((x, qb));
+            let mut keep_masks = Vec::new();
+            loop {
+                let mut batch = Vec::new();
+                for item in std::mem::take(&mut this.pending_masks) {
+                    if filter.is_none_or(|s| s.contains(&item.1)) {
+                        batch.push(item);
+                    } else {
+                        keep_masks.push(item);
+                    }
                 }
-                this.s.m.set_phi(v, incoming);
+                if batch.is_empty() {
+                    break;
+                }
+                for (v, b, i) in batch {
+                    let phi = &p.blocks[b].phis[i];
+                    let offset = p.blocks[b].offset;
+                    let args = st
+                        .phi_masks
+                        .get(&phi.value)
+                        .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+                    let mut incoming = Vec::new();
+                    for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                        let Some(qb) = this.tail[q] else { continue };
+                        let qb = this.edges.get(&(q, b)).copied().unwrap_or(qb);
+                        let x = this.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                        incoming.push((x, qb));
+                    }
+                    this.s.m.set_phi(v, incoming);
+                }
             }
+            this.pending_masks.extend(keep_masks);
             Ok(())
         };
         drain_pending_masks(self)?;
@@ -12987,7 +13075,17 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+        let mut to_fill = Vec::new();
+        let mut keep_data = Vec::new();
+        for item in std::mem::take(&mut self.data_phis) {
+            if filter.is_none_or(|s| s.contains(&item.1)) {
+                to_fill.push(item);
+            } else {
+                keep_data.push(item);
+            }
+        }
+        self.data_phis = keep_data;
+        for (v, b, i) in to_fill {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             let live = live_phis.contains(&phi.value);
@@ -13096,8 +13194,22 @@ impl<'a> Lower<'a> {
         // Materializing chained lane-mask/scc_some phis above can create new
         // Atom::Phi mask joins via `boolean`; fill them before finishing.
         drain_pending_masks(self)?;
-        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
-            self.s.m.set_phi(phi, incoming);
+        if let Some(s) = filter {
+            let keys: Vec<usize> = self
+                .counters
+                .keys()
+                .copied()
+                .filter(|k| s.contains(k))
+                .collect();
+            for k in keys {
+                if let Some((phi, incoming)) = self.counters.remove(&k) {
+                    self.s.m.set_phi(phi, incoming);
+                }
+            }
+        } else {
+            for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
+                self.s.m.set_phi(phi, incoming);
+            }
         }
         Ok(())
     }

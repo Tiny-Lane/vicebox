@@ -37,6 +37,8 @@ fn probe() {
             half_views: Vec::new(),
             direct_heap: Default::default(),
             table_access: Default::default(),
+        tlas_bindings: Vec::new(),
+        hw_rt_ray_query: false,
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

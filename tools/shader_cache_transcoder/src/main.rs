@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use victory_shader::emit::{
     self, validator::Validator, HostShader, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, StaticSampler, TABLE_ACCESS_BUFFER_SRV,
-    TABLE_ACCESS_BUFFER_UAV, TABLE_ACCESS_CBV, TABLE_ACCESS_CLASSIFIED, TABLE_ACCESS_DYNAMIC_SPAN,
-    TABLE_ACCESS_TEXTURE_SRV, TABLE_ACCESS_TEXTURE_UAV, USER_BVH_EMPTY,
+    SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, StaticSampler,
+    TABLE_ACCESS_BUFFER_SRV, TABLE_ACCESS_BUFFER_UAV, TABLE_ACCESS_CBV, TABLE_ACCESS_CLASSIFIED,
+    TABLE_ACCESS_DYNAMIC_SPAN, TABLE_ACCESS_TEXTURE_SRV, TABLE_ACCESS_TEXTURE_UAV, USER_BVH_EMPTY,
 };
 use victory_shader::gfx10::Fields;
 use victory_shader::resource::{Role, Source};
@@ -22,6 +22,7 @@ const PACK_MAGIC: &[u8; 8] = b"PCSHPK01";
 const PCSH_VERSION: u32 = 1;
 const PCSH_RECORD_VERSION: u32 = 2;
 const PCSH_HALF_VIEWS_RECORD_VERSION: u32 = 3;
+const PCSH_HWRT_RECORD_VERSION: u32 = 4;
 const SGD5_MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
 const MAX_UNPACKED: usize = 64 << 20;
 
@@ -51,8 +52,13 @@ const FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_READ: u32 = 1 << 16;
 const FEAT_DIRECT_RESOURCE_HEAP_BUFFER_UAV: u32 = 1 << 17;
 const FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_UAV: u32 = 1 << 18;
 const FEAT_SLOT_VIEW_ADDRESSES: u32 = 1 << 19;
+const FEAT_HW_RT_RAYQUERY: u32 = 1 << 20;
 
 const MIN_SYNTHETIC_ROOT_SLOT: u8 = SLOT_VIEW_ADDRESSES;
+
+fn is_hw_rt_tlas_slot(slot: u8) -> bool {
+    (SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&slot)
+}
 
 const TARGET_FLAG_RDNA: u32 = 1 << 0;
 const TARGET_FLAG_VALIDATED: u32 = 1 << 1;
@@ -60,6 +66,7 @@ const TARGET_FLAG_HALF_VIEWS: u32 = 1 << 2;
 const TARGET_FLAG_BVH_EMPTY_BRANCH: u32 = 1 << 3;
 const TARGET_FLAG_PRECISE_DIRECT_HEAP: u32 = 1 << 4;
 const TARGET_FLAG_RESOURCE_KIND_CLASS: u32 = 1 << 5;
+const TARGET_FLAG_HW_RT_RAYQUERY: u32 = 1 << 6;
 
 const TABLE_ACCESS_KIND_MASK: u8 = TABLE_ACCESS_CBV
     | TABLE_ACCESS_BUFFER_SRV
@@ -356,13 +363,19 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
         mask |= FEAT_STATIC_SAMPLERS;
     }
     if shader.root_cbvs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
-        || shader.root_srvs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
+        || shader
+            .root_srvs
+            .iter()
+            .any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT && !is_hw_rt_tlas_slot(r))
         || shader.root_uavs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
     {
         mask |= FEAT_ROOT_DESCRIPTORS;
     }
     if !shader.half_views.is_empty() {
         mask |= FEAT_HALF_VIEWS;
+    }
+    if !shader.tlas_bindings.is_empty() {
+        mask |= FEAT_HW_RT_RAYQUERY;
     }
     if shader
         .user_data
@@ -594,14 +607,47 @@ fn encode_pcsh_record_with_spans(
     half_views.sort_unstable();
     half_views.dedup();
     let has_half_views = !half_views.is_empty();
-    let record_version = if has_half_views {
+    let mut tlas_bindings = shader.tlas_bindings.clone();
+    tlas_bindings.sort_unstable_by_key(|&(slot, _, _)| slot);
+    tlas_bindings.dedup_by_key(|&mut (slot, _, _)| slot);
+    let has_tlas_bindings = !tlas_bindings.is_empty();
+    if has_tlas_bindings {
+        assert!(
+            tlas_bindings.len() <= 12,
+            "PCSH v4 supports at most 12 TLAS bindings, got {}",
+            tlas_bindings.len()
+        );
+        for &(tlas_slot, _, _) in &tlas_bindings {
+            assert!(
+                is_hw_rt_tlas_slot(tlas_slot) && shader.root_srvs.contains(&tlas_slot),
+                "PCSH v4 TLAS slot t{tlas_slot} must be in 230..=241 and present in root_srvs"
+            );
+        }
+        for &srv_slot in &shader.root_srvs {
+            assert!(
+                !is_hw_rt_tlas_slot(srv_slot)
+                    || tlas_bindings.iter().any(|&(slot, _, _)| slot == srv_slot),
+                "root_srvs TLAS slot t{srv_slot} missing from tlas_bindings"
+            );
+        }
+    } else {
+        assert!(
+            !shader.root_srvs.iter().any(|&r| is_hw_rt_tlas_slot(r)),
+            "non-v4 PCSH record must not reference TLAS root slots 230..=241"
+        );
+    }
+    let record_version = if has_tlas_bindings {
+        PCSH_HWRT_RECORD_VERSION
+    } else if has_half_views {
         PCSH_HALF_VIEWS_RECORD_VERSION
     } else {
         PCSH_RECORD_VERSION
     };
     let root_bytes = shader.root_cbvs.len() + shader.root_srvs.len() + shader.root_uavs.len();
     let root_pad = (4 - (root_bytes % 4)) % 4;
-    let trailer_bytes = if has_half_views {
+    let trailer_bytes = if has_tlas_bindings {
+        16 + (table_spans.len() + half_views.len() + tlas_bindings.len()) * 8
+    } else if has_half_views {
         8 + (table_spans.len() + half_views.len()) * 8
     } else {
         table_spans.len() * 8
@@ -675,7 +721,24 @@ fn encode_pcsh_record_with_spans(
     }
 
     buf.extend_from_slice(&shader.dxil);
-    if has_half_views {
+    if has_tlas_bindings {
+        buf.extend_from_slice(&(table_spans.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(half_views.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(tlas_bindings.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for (&slot, &(span, has_cbv, access_flags)) in table_spans {
+            buf.extend_from_slice(&[slot, u8::from(has_cbv), access_flags, 0]);
+            buf.extend_from_slice(&span.to_le_bytes());
+        }
+        for (slot, dword_offset) in half_views {
+            buf.extend_from_slice(&[slot, 0, 0, 0]);
+            buf.extend_from_slice(&dword_offset.to_le_bytes());
+        }
+        for (tlas_slot, table_slot, table_dword) in tlas_bindings {
+            buf.extend_from_slice(&[tlas_slot, table_slot, 0, 0]);
+            buf.extend_from_slice(&table_dword.to_le_bytes());
+        }
+    } else if has_half_views {
         buf.extend_from_slice(&(table_spans.len() as u32).to_le_bytes());
         buf.extend_from_slice(&(half_views.len() as u32).to_le_bytes());
         for (&slot, &(span, has_cbv, access_flags)) in table_spans {
@@ -1099,6 +1162,7 @@ fn main() {
     let mut rect_pairs: Option<PathBuf> = None;
     let mut half_views: bool = false;
     let mut bvh_empty_branch: bool = true;
+    let mut hw_rt_arg: Option<bool> = None;
     let mut shader_opt_arg: Option<u32> = None;
     let mut filter_hashes: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
@@ -1122,6 +1186,8 @@ fn main() {
             "--rect-pairs" => { i += 1; rect_pairs = Some(PathBuf::from(&args[i])); }
             "--half-views" => { half_views = true; }
             "--no-bvh-empty-branch" => { bvh_empty_branch = false; }
+            "--hw-rt" => { hw_rt_arg = Some(true); }
+            "--no-hw-rt" => { hw_rt_arg = Some(false); }
             "--shader-opt" => {
                 i += 1;
                 let raw = args[i].trim();
@@ -1184,6 +1250,10 @@ fn main() {
     emit::set_raw_views(raw_views_base);
     emit::set_half_views(half_views);
     emit::set_bvh_empty_branch(bvh_empty_branch);
+    if let Some(on) = hw_rt_arg {
+        emit::set_hw_rt(on);
+    }
+    let hw_rt = emit::hw_rt();
     if let Some(mask) = shader_opt_arg {
         emit::set_shader_opt(mask);
     }
@@ -1198,6 +1268,7 @@ fn main() {
     if validate { target_flags |= TARGET_FLAG_VALIDATED; }
     if half_views { target_flags |= TARGET_FLAG_HALF_VIEWS; }
     if bvh_empty_branch { target_flags |= TARGET_FLAG_BVH_EMPTY_BRANCH; }
+    if hw_rt { target_flags |= TARGET_FLAG_HW_RT_RAYQUERY; }
 
     let validator_dll = if validate {
         let p = Validator::default_path();
@@ -1249,8 +1320,8 @@ fn main() {
     }
     let scan_secs = t0.elapsed().as_secs_f64();
     println!(
-        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, rect_gs={}, shader_opt={} [wide={}, hoist={}], validate={})...",
-        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate
+        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, rect_gs={}, shader_opt={} [wide={}, hoist={}], validate={})...",
+        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate
     );
 
     let t1 = Instant::now();
@@ -1515,7 +1586,7 @@ fn main() {
 
     let mut by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
-    let mut feat_counts = [0usize; 20];
+    let mut feat_counts = [0usize; 21];
     let mut clean_no_special_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut clean_without_mem_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut direct_heap_by_stage: BTreeMap<u32, StageDirectHeapStats> = BTreeMap::new();
@@ -1656,7 +1727,7 @@ fn main() {
         if records.is_empty() { " (not written; no valid records)" } else { "" });
     let _ = writeln!(&mut report, "Pack size         : {:.2} MiB ({} bytes)", pack_bytes as f64 / (1024.0 * 1024.0), pack_bytes);
     let _ = writeln!(&mut report, "Raw DXIL total    : {:.2} MiB", total_dxil_bytes as f64 / (1024.0 * 1024.0));
-    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, rect_gs={}, shader_opt={} (wide={}, hoist={}), validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate);
+    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, rect_gs={}, shader_opt={} (wide={}, hoist={}), validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate);
     let _ = writeln!(&mut report, "Timing            : scan={:.2}s, translate={:.2}s ({} threads)", scan_secs, translate_secs, jobs);
     let _ = writeln!(&mut report, "Unique containers : {}", total_n);
     let _ = writeln!(&mut report, "Translated OK     : {} ({:.2}%)", standalone_count, (standalone_count as f64 * 100.0) / total_n.max(1) as f64);
@@ -1751,6 +1822,7 @@ fn main() {
         "DIRECT_RESOURCE_HEAP_BUFFER_UAV",
         "DIRECT_RESOURCE_HEAP_TEXTURE_UAV",
         "SLOT_VIEW_ADDRESSES (t251)",
+        "HW_RT_RAYQUERY (t230..t241)",
     ];
     let _ = writeln!(&mut report, "\nFeature Mask Counts (across {} translated shaders):", records.len());
     for (bit, name) in feat_names.iter().enumerate() {
@@ -1823,6 +1895,8 @@ mod tests {
             half_views,
             direct_heap: DirectHeapUsage::default(),
             table_access: BTreeMap::new(),
+        tlas_bindings: Vec::new(),
+        hw_rt_ray_query: false,
         }
     }
 
@@ -2823,5 +2897,100 @@ mod tests {
             Some(&(1, false, TABLE_ACCESS_CLASSIFIED | TABLE_ACCESS_BUFFER_UAV)),
             "output UAV table span must remain exact, spans={spans:?}"
         );
+    }
+
+    #[test]
+    fn encode_pcsh_record_emits_v4_for_hw_rt_tlas_bindings() {
+        for with_half_views in [false, true] {
+            let half_views = if with_half_views {
+                vec![(2u8, 16u32), (1u8, 8u32)]
+            } else {
+                Vec::new()
+            };
+            let mut shader = dummy_host_shader(half_views);
+            shader.root_srvs = vec![SLOT_TLAS_BASE, SLOT_TLAS_BASE + 1, SLOT_MEMORY];
+            shader.tlas_bindings = vec![(SLOT_TLAS_BASE + 1, 1, 24), (SLOT_TLAS_BASE, 1, 8)];
+            shader.hw_rt_ray_query = true;
+
+            let mut spans = TableSpanMap::new();
+            spans.insert(1, (4, false, TABLE_ACCESS_CLASSIFIED | TABLE_ACCESS_BUFFER_SRV));
+
+            let (mask, bytes) = encode_pcsh_record_with_spans(
+                [0xAA; 32],
+                [0xBB; 16],
+                (32u32 << 8)
+                    | TARGET_FLAG_VALIDATED
+                    | TARGET_FLAG_PRECISE_DIRECT_HEAP
+                    | TARGET_FLAG_RESOURCE_KIND_CLASS
+                    | TARGET_FLAG_HW_RT_RAYQUERY,
+                499_999,
+                500_000,
+                &shader,
+                &spans,
+            );
+            assert_eq!(u32_le(&bytes, 4), Some(PCSH_HWRT_RECORD_VERSION));
+            assert_ne!(mask & FEAT_HW_RT_RAYQUERY, 0);
+            assert_eq!(mask & FEAT_ROOT_DESCRIPTORS, 0);
+            assert_eq!((mask & FEAT_HALF_VIEWS) != 0, with_half_views);
+
+            // Header (108) + root_srvs (3) + pad (1) + dxil (8) = 120.
+            let trailer = &bytes[120..];
+            let expected_hv = if with_half_views { 2usize } else { 0usize };
+            assert_eq!(trailer.len(), 16 + (1 + expected_hv + 2) * 8);
+            assert_eq!(u32_le(trailer, 0), Some(1));
+            assert_eq!(u32_le(trailer, 4), Some(expected_hv as u32));
+            assert_eq!(u32_le(trailer, 8), Some(2));
+            assert_eq!(u32_le(trailer, 12), Some(0));
+
+            let tlas_off = 16 + (1 + expected_hv) * 8;
+            assert_eq!(&trailer[tlas_off..tlas_off + 4], &[SLOT_TLAS_BASE, 1, 0, 0]);
+            assert_eq!(u32_le(trailer, tlas_off + 4), Some(8));
+            assert_eq!(
+                &trailer[tlas_off + 8..tlas_off + 12],
+                &[SLOT_TLAS_BASE + 1, 1, 0, 0]
+            );
+            assert_eq!(u32_le(trailer, tlas_off + 12), Some(24));
+        }
+    }
+
+    #[test]
+    fn image_sample_lz_o_3d_a16_extracts_signed_z_offset() {
+        let mut words = vec![
+            s_mov_b32(4, 0),
+            s_mov_b32(5, 0x80),
+            s_mov_b32(6, 1),
+            s_mov_b32(7, 0x80),
+        ];
+        words.extend(s_load_dwordx8(12, 4, 0)); // 3D texture SRV
+        words.extend(s_load_dwordx4(8, 6, 0)); // sampler
+        words.extend(s_load_dwordx4(20, 4, 64)); // output UAV
+        // v2 = packed signed 6-bit offsets: x = +1 (0x01), y = -2 (0x3E), z = -3 (0x3D)
+        words.push(v_mov_b32(2, 255));
+        words.push(0x003D_3E01);
+        words.push(v_mov_b32(3, 0x80)); // a16 u, v = 0.0h
+        words.push(v_mov_b32(4, 0x80)); // a16 w = 0.0h
+        // image_sample_lz_o (op=0x37), dim=2 (3D), dmask=0xF, a16=1, ssamp=s8, srsrc=s12, vdata=v12, vaddr=v2
+        let w0 = 0xF000_0000 | (0x37 << 18) | (0xF << 8) | (2 << 3);
+        let w1 = (1u32 << 30) | ((8u32 >> 2) << 21) | ((12u32 >> 2) << 16) | (12u32 << 8) | 2u32;
+        words.extend([w0, w1]);
+        words.extend(buffer_store_dword(12, 20, 0));
+        words.push(S_ENDPGM);
+
+        let (_, mut shader) = translate_synthetic_cs(
+            &words,
+            vec![
+                root_param(RootType::Table, 0, 1, 0),
+                root_param(RootType::SamplerHeap, 1, 1, 1),
+            ],
+            vec![
+                used_table(ResourceType::Srv, 0, 8, 0, 0),
+                used_table(ResourceType::Uav, 16, 4, 0, 0),
+            ],
+            2,
+        );
+        let mut validator = Validator::load(None).expect("dxil.dll validator");
+        validator
+            .validate(&mut shader.dxil)
+            .expect("3D a16 image_sample_lz_o with Z offset must pass dxil.dll validation");
     }
 }

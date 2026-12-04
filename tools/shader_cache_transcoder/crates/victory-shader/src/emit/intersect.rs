@@ -233,9 +233,9 @@ impl<'a> Lower<'a> {
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // Kinds 6 and 7 (instance / procedural / NONE): return [NONE; 4] so
+        // traversal loops treat them as empty rather than a bogus triangle miss.
+        let other = [self.s.m.i32(bvh::NONE); 4];
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
@@ -252,17 +252,16 @@ impl<'a> Lower<'a> {
         }
         let mut results = self.end_guarded(gate, &results);
         if let Some(e) = empty {
-            // Empty/disabled BVH: a box node (kinds 4 and 5) has no children;
-            // triangles and other node kinds miss.
+            // Empty/disabled BVH: boxes, instances, and procedural nodes (kinds 4..=7)
+            // return NONE; only triangle nodes (kinds 0..=3) return MISS.
             let c = self.cur;
-            let (k7, k6, k4) = (self.s.m.i32(7), self.s.m.i32(6), self.s.m.i32(4));
+            let (k7, k4) = (self.s.m.i32(7), self.s.m.i32(4));
             let kind = self.s.m.bin(c, Bin::And, pointer, k7);
-            let pair = self.s.m.bin(c, Bin::And, kind, k6);
-            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let is_non_tri = self.s.m.cmp(c, pred::IUGE, kind, k4);
             for (k, r) in results.iter_mut().enumerate() {
                 let none = self.s.m.i32(bvh::NONE);
                 let miss = self.s.m.i32(bvh::MISS[k].to_bits());
-                let answer = self.s.m.select(c, is_box, none, miss);
+                let answer = self.s.m.select(c, is_non_tri, none, miss);
                 *r = self.s.m.select(c, e, answer, *r);
             }
         }

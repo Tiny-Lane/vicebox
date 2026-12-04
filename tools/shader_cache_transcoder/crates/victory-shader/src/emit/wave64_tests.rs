@@ -153,6 +153,8 @@ fn lowered_counted(
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     })
 }
 
@@ -343,6 +345,8 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1528,6 +1532,8 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));

@@ -197,6 +197,8 @@ pub(super) fn build_compute_shader(
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -781,7 +783,7 @@ fn early_no_bvh_branch_returns_empty_answers_and_preserves_outputs() {
                     .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
                 for t in 0..THREADS as usize {
                     let want = match batch.get(t).copied().flatten() {
-                        Some((_, 4 | 5, _)) => {
+                        Some((_, 4..=7, _)) => {
                             saw_box += 1;
                             [bvh::NONE; 4]
                         }

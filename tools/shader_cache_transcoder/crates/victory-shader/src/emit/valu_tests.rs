@@ -184,6 +184,8 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1980,6 +1982,8 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2195,6 +2199,8 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2574,6 +2580,8 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         half_views: l.half_views,
         direct_heap: l.direct_heap,
         table_access: l.table_access,
+        tlas_bindings: l.tlas_bindings,
+        hw_rt_ray_query: l.hw_rt_ray_query,
     };
     let bits: [u32; 8] =
         [0x3C00_0001, 0x7E00_BC00, 0xFFFF_8000, 0xABCD_1234, 0x0002_0000, 0x7BFF_FBFF, 0xDEAD_BEEF, 0xCAFE_BABE];

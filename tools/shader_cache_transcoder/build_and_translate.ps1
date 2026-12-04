@@ -10,6 +10,8 @@ param(
     [string]$RectPairs,
     [switch]$HalfViews,
     [switch]$NoBvhEmptyBranch,
+    [switch]$HwRt,
+    [switch]$NoHwRt,
     [string]$ShaderOpt,
     [string]$FilterHashes,
     [int]$MaxWave = 32,
@@ -67,6 +69,8 @@ try {
     if ($rectPairManifest) { $cliArgs += @('--rect-pairs', $rectPairManifest) }
     if ($HalfViews) { $cliArgs += '--half-views' }
     if ($NoBvhEmptyBranch) { $cliArgs += '--no-bvh-empty-branch' }
+    if ($HwRt) { $cliArgs += '--hw-rt' }
+    if ($NoHwRt) { $cliArgs += '--no-hw-rt' }
     if ($ShaderOpt) { $cliArgs += @('--shader-opt', $ShaderOpt) }
     if ($filterHashPath) { $cliArgs += @('--filter-hashes', $filterHashPath) }
     if ($Rdna) { $cliArgs += '--rdna' }

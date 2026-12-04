@@ -87,6 +87,8 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         half_views: Vec::new(),
         direct_heap: lowered.direct_heap,
         table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -392,6 +394,8 @@ fn immediate_sampler_chosen_by_control_flow() {
             half_views: Vec::new(),
             direct_heap: lowered.direct_heap,
             table_access: lowered.table_access,
+        tlas_bindings: lowered.tlas_bindings,
+        hw_rt_ray_query: lowered.hw_rt_ray_query,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
