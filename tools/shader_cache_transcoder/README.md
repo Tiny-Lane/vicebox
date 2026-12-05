@@ -115,7 +115,12 @@ Enables O(log N) binary search in ~1.66 MiB RAM and on-demand `ReadFile` per PSO
 - `sourceSha256[32]`: SHA-256 of original Xbox DXBC container
 - `sourceDxbcHash[16]`: original DXBC header digest (`bytes[4..20]`)
 - `stage` (u32): `0=PS`, `1=VS`, `2=GS`, `5=CS`, `13=MS`
-- `featureMask` (u32): `bit0`=SLOT_STRIDES(`t255`), `bit1`=SLOT_TABLE_STRIDES(`t252`), `bit2`=SLOT_MEMORY/FAULTS(`t254`/`u253`), `bit3`=SPECIAL_USER_DATA, `bit4`=ROOT_INDEXED_VIEWS, `bit5`=DIRECT_HEAP_INDEXING, `bit6`=STATIC_SAMPLERS, `bit7`=ROOT_DESCRIPTORS, `bit8`=WAVE_OPS, `bit9`=HALF_VIEWS, `bit10`=BVH_EMPTY_BRANCH, `bit11`=PRECISE_DIRECT_HEAP_CLASS, `bit12`=DIRECT_RESOURCE_HEAP_READ, `bit13`=DIRECT_RESOURCE_HEAP_UAV, `bit14`=DIRECT_SAMPLER_HEAP, `bit15`=DIRECT_RESOURCE_HEAP_BUFFER_READ, `bit16`=DIRECT_RESOURCE_HEAP_TEXTURE_READ, `bit17`=DIRECT_RESOURCE_HEAP_BUFFER_UAV, `bit18`=DIRECT_RESOURCE_HEAP_TEXTURE_UAV
+- `featureMask` (u32): `bit0`=SLOT_STRIDES(`t255`), `bit1`=SLOT_TABLE_STRIDES(`t252`), `bit2`=SLOT_MEMORY/FAULTS(`t254`/`u253`), `bit3`=SPECIAL_USER_DATA, `bit4`=ROOT_INDEXED_VIEWS, `bit5`=DIRECT_HEAP_INDEXING, `bit6`=STATIC_SAMPLERS, `bit7`=ROOT_DESCRIPTORS, `bit8`=WAVE_OPS, `bit9`=HALF_VIEWS, `bit10`=BVH_EMPTY_BRANCH, `bit11`=PRECISE_DIRECT_HEAP_CLASS, `bit12`=DIRECT_RESOURCE_HEAP_READ, `bit13`=DIRECT_RESOURCE_HEAP_UAV, `bit14`=DIRECT_SAMPLER_HEAP, `bit15`=DIRECT_RESOURCE_HEAP_BUFFER_READ, `bit16`=DIRECT_RESOURCE_HEAP_TEXTURE_READ, `bit17`=DIRECT_RESOURCE_HEAP_BUFFER_UAV, `bit18`=DIRECT_RESOURCE_HEAP_TEXTURE_UAV, `bit19`=SLOT_VIEW_ADDRESSES(`t251`), `bit20`=HW_RT_RAYQUERY, `bit21`=SLOT_MEMORY_READ_ONLY.
+  Bit 21 certifies that the compute shader performs no stores or atomics
+  through the title page directory. The shader can report faults through
+  `u253` and write through other UAV bindings, including ones backed by title
+  pages. With bit 2 set and bit 21 clear, writes through the page directory
+  remain possible.
 - `recordOffset` (u64): file offset to `PCSH` record
 - `recordSize` (u32): byte length of `PCSH` record
 

@@ -90,6 +90,7 @@ fn passthrough_vs() -> HostShader {
         table_access: Default::default(),
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
+        slot_memory_read_only: false,
     }
 }
 
@@ -172,6 +173,7 @@ fn build_cs(
         table_access: lowered.table_access,
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
+        slot_memory_read_only: lowered.slot_memory_read_only,
     })
 }
 
@@ -752,6 +754,7 @@ fn ds_bpermute_zeros_inactive_lanes_in_wave64_on_wave32_host_on_gpu() {
         table_access: Default::default(),
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
+        slot_memory_read_only: false,
     };
     let views = [
         View::Buffer { data: &[0u32], stride: Stride::Raw },

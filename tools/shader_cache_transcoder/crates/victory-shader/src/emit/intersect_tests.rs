@@ -199,6 +199,7 @@ pub(super) fn build_compute_shader(
         table_access: lowered.table_access,
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
+        slot_memory_read_only: lowered.slot_memory_read_only,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

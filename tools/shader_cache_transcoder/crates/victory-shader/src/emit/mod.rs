@@ -537,6 +537,9 @@ pub struct HostShader {
     pub tlas_bindings: Vec<(u8, u8, u32)>,
     /// Whether this shader lifted at least one BVH traversal loop to SM 6.6 `RayQuery`.
     pub hw_rt_ray_query: bool,
+    /// Compute lowering proved no stores or atomics to title memory through
+    /// the page directory. Internal fault reporting can still write u253.
+    pub slot_memory_read_only: bool,
 }
 
 impl HostShader {
@@ -1644,6 +1647,7 @@ fn emit_program_plain(
         table_access: l.table_access,
         tlas_bindings: l.tlas_bindings,
         hw_rt_ray_query: l.hw_rt_ray_query,
+        slot_memory_read_only: l.slot_memory_read_only,
     };
     Ok((shader, wave_size))
 }
@@ -2505,6 +2509,7 @@ mod tests {
             table_access: Default::default(),
             tlas_bindings: Vec::new(),
             hw_rt_ray_query: false,
+            slot_memory_read_only: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2522,6 +2527,7 @@ mod tests {
                 table_access: Default::default(),
             tlas_bindings: Vec::new(),
             hw_rt_ray_query: false,
+            slot_memory_read_only: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3152,6 +3158,7 @@ mod tests {
             table_access: l.table_access,
             tlas_bindings: l.tlas_bindings,
             hw_rt_ray_query: l.hw_rt_ray_query,
+            slot_memory_read_only: l.slot_memory_read_only,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3310,6 +3317,7 @@ mod tests {
                 table_access: l.table_access,
             tlas_bindings: l.tlas_bindings,
             hw_rt_ray_query: l.hw_rt_ray_query,
+            slot_memory_read_only: l.slot_memory_read_only,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3879,6 +3887,7 @@ mod barycentric_tests {
             table_access: Default::default(),
             tlas_bindings: Vec::new(),
             hw_rt_ray_query: false,
+            slot_memory_read_only: false,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

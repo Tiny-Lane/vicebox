@@ -588,6 +588,7 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
         table_access: Default::default(),
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
+        slot_memory_read_only: false,
     })
 }
 

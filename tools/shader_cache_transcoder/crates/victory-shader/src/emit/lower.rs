@@ -171,6 +171,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::slot_memory_read_only`].
+    pub slot_memory_read_only: bool,
     /// Synthetic root SRV TLAS bindings: `(tlas_slot 230..=241, table_slot, table_dword)`.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
     /// Whether this shader lifted at least one BVH traversal loop to SM 6.6 `RayQuery`.
@@ -511,6 +513,8 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// A store or atomic through the title page directory was lowered.
+    writes_slot_memory: bool,
     /// (Coder W) Guarded regions open now ([`Lower::begin_guarded`]): values made inside one
     /// do not reach past its end.
     guard_depth: u32,
@@ -1560,6 +1564,7 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            writes_slot_memory: false,
             guard_depth: 0,
             notes_pending: Vec::new(),
             reuse_key: None,
@@ -2684,6 +2689,9 @@ impl<'a> Lower<'a> {
             .collect();
         root_srvs.sort_unstable();
         root_srvs.dedup();
+        let slot_memory_read_only = self.x.native.stage == HwStage::Cs
+            && root_srvs.contains(&super::shader::SLOT_MEMORY)
+            && !self.writes_slot_memory;
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let emitted_tlas: HashSet<u8> = self.s.root_tlas.iter().map(|r| r.0).collect();
         let mut tlas_bindings: Vec<(u8, u8, u32)> = self
@@ -2709,6 +2717,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            slot_memory_read_only,
             tlas_bindings,
             hw_rt_ray_query,
             half_views,
@@ -3714,6 +3723,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {
+            self.writes_slot_memory = true;
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
         } else {

@@ -53,6 +53,7 @@ const FEAT_DIRECT_RESOURCE_HEAP_BUFFER_UAV: u32 = 1 << 17;
 const FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_UAV: u32 = 1 << 18;
 const FEAT_SLOT_VIEW_ADDRESSES: u32 = 1 << 19;
 const FEAT_HW_RT_RAYQUERY: u32 = 1 << 20;
+const FEAT_SLOT_MEMORY_READ_ONLY: u32 = 1 << 21;
 
 const MIN_SYNTHETIC_ROOT_SLOT: u8 = SLOT_VIEW_ADDRESSES;
 
@@ -345,6 +346,9 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
     }
     if shader.root_srvs.contains(&SLOT_MEMORY) || shader.root_uavs.contains(&SLOT_FAULTS) {
         mask |= FEAT_SLOT_MEMORY;
+        if shader.stage == HwStage::Cs && shader.slot_memory_read_only {
+            mask |= FEAT_SLOT_MEMORY_READ_ONLY;
+        }
     }
     if shader.user_data.iter().any(|u| matches!(u.root, RootType::Other(_))) {
         mask |= FEAT_SPECIAL_USER_DATA;
@@ -1597,7 +1601,7 @@ fn main() {
 
     let mut by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
-    let mut feat_counts = [0usize; 21];
+    let mut feat_counts = [0usize; 22];
     let mut clean_no_special_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut clean_without_mem_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut direct_heap_by_stage: BTreeMap<u32, StageDirectHeapStats> = BTreeMap::new();
@@ -1834,6 +1838,7 @@ fn main() {
         "DIRECT_RESOURCE_HEAP_TEXTURE_UAV",
         "SLOT_VIEW_ADDRESSES (t251)",
         "HW_RT_RAYQUERY (t230..t241)",
+        "SLOT_MEMORY_READ_ONLY",
     ];
     let _ = writeln!(&mut report, "\nFeature Mask Counts (across {} translated shaders):", records.len());
     for (bit, name) in feat_names.iter().enumerate() {
@@ -1908,6 +1913,7 @@ mod tests {
             table_access: BTreeMap::new(),
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
+        slot_memory_read_only: false,
         }
     }
 
@@ -2458,35 +2464,99 @@ mod tests {
     }
 
     #[test]
-    fn feature_mask_slot_memory_without_resource_heap_sets_bit2_bit5_bit11_only() {
-        let mut words = Vec::new();
-        words.push(s_mov_b32(4, 2));
-        words.push(s_mov_b32(5, 0x80));
-        words.extend(s_load_dwordx4(8, 4, 0));
-        words.push(v_mov_b32(2, 0));
-        words.push(v_mov_b32(3, 1));
-        words.extend([0xDC30_8000, 0x007D_0002]); // global_load_dword v0, v[2:3], off
-        words.extend(buffer_store_dword(0, 8, 0));
-        words.push(S_ENDPGM);
-
-        let (_, shader) = translate_synthetic_cs(
-            &words,
-            vec![
-                root_param(RootType::Constants, 0, 2, 0),
-                root_param(RootType::Table, 2, 1, 1),
-            ],
-            vec![used_table(ResourceType::Uav, 0, 4, 2, 1)],
-            3,
-        );
-        let mask = compute_feature_mask(&shader);
+    fn feature_mask_slot_memory_read_only_distinguishes_page_writes() {
+        let mut body = vec![s_mov_b32(4, 2), s_mov_b32(5, 0x80)];
+        body.extend(s_load_dwordx4(8, 4, 0));
+        body.extend([v_mov_b32(2, 0), v_mov_b32(3, 1)]);
+        body.extend([0xDC30_8000, 0x007D_0002]); // global_load_dword v0, v[2:3], off
+        body.extend(buffer_store_dword(0, 8, 0));
         let checked = FEAT_SLOT_MEMORY
+            | FEAT_SLOT_MEMORY_READ_ONLY
             | FEAT_DIRECT_HEAP
             | FEAT_PRECISE_DIRECT_HEAP_CLASS
             | DIRECT_HEAP_CLASS_BITS;
-        assert_eq!(
-            mask & checked,
-            FEAT_SLOT_MEMORY | FEAT_DIRECT_HEAP | FEAT_PRECISE_DIRECT_HEAP_CLASS
-        );
+        let base = FEAT_SLOT_MEMORY | FEAT_DIRECT_HEAP | FEAT_PRECISE_DIRECT_HEAP_CLASS;
+        for (write, expected) in [
+            (None, base | FEAT_SLOT_MEMORY_READ_ONLY),
+            (Some(0xDC70_8000), base), // global_store_dword v[2:3], v0, off
+            (Some(0xDCC8_8000), base), // global_atomic_add v[2:3], v0, off
+        ] {
+            let mut words = body.clone();
+            if let Some(op) = write {
+                words.extend([op, 0x007D_0002]);
+            }
+            words.push(S_ENDPGM);
+            let (_, shader) = translate_synthetic_cs(
+                &words,
+                vec![
+                    root_param(RootType::Constants, 0, 2, 0),
+                    root_param(RootType::Table, 2, 1, 1),
+                ],
+                vec![used_table(ResourceType::Uav, 0, 4, 2, 1)],
+                3,
+            );
+            assert!(shader.root_uavs.contains(&SLOT_FAULTS));
+            assert_eq!(compute_feature_mask(&shader) & checked, expected, "{write:08x?}");
+        }
+    }
+
+    #[test]
+    fn feature_mask_slot_memory_read_only_excludes_spilled_root_uav_stores() {
+        // Use the structure builder's spilled-table sequence from spill.rs:
+        // s[0:1] points to user data, with the root UAV address at byte 0
+        // and the output table pointer at byte 8. Each lane copies a dword
+        // to the regular output UAV. With writeback, it also writes the
+        // corresponding entry in a second block of the root UAV.
+        let mut body = vec![
+            0x8703_FF01, 0x0000_00FF, // s_and_b32 s3, s1, 0xff
+            s_mov_b32(2, 0),          // s_mov_b32 s2, s0
+            0xF404_0201, 0xFA00_0000, // s_load_dwordx2 s[8:9], s[2:3], 0
+            s_mov_b32(10, 0xC1),      // s_mov_b32 s10, -1
+            s_mov_b32(11, 0xFF), 0x1101_4FAC, // raw buffer descriptor word 3
+            0xF400_0101, 0xFA00_0008, // s_load_dword s4, s[2:3], 8
+            s_mov_b32(5, 0x80),       // s_mov_b32 s5, 0
+            0x3404_0082,              // v_lshlrev_b32 v2, 2, v0 (lane byte offset)
+        ];
+        body.extend(s_load_dwordx4(12, 4, 0));
+        let lane_offset = |[op, args]: [u32; 2]| [op | (1 << 12), args | 2]; // offen v2
+        body.extend(lane_offset(buffer_load_dword(1, 8, 0)));
+        body.extend(lane_offset(buffer_store_dword(1, 12, 0)));
+
+        for writeback in [false, true] {
+            let mut words = body.clone();
+            if writeback {
+                words.extend(lane_offset(buffer_store_dword(1, 8, 32 * 4)));
+            }
+            words.push(S_ENDPGM);
+            let (_, shader) = translate_synthetic_cs(
+                &words,
+                vec![
+                    root_param(RootType::Descriptor, 16, 2, 0),
+                    root_param(RootType::Table, 18, 1, 1),
+                ],
+                vec![
+                    victory_shader::UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Descriptor,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 2,
+                        user_data: 16,
+                        slot: 0,
+                    },
+                    used_table(ResourceType::Uav, 0, 4, 18, 1),
+                ],
+                2,
+            );
+            assert!(shader.user_data.iter().any(|u| {
+                u.slot == 0
+                    && u.root == RootType::Other(victory_shader::emit::USER_ROOT_ADDRESS)
+            }));
+            let mask = compute_feature_mask(&shader);
+            assert_ne!(mask & FEAT_SLOT_MEMORY, 0);
+            assert_eq!(mask & FEAT_SLOT_MEMORY_READ_ONLY != 0, !writeback);
+        }
     }
 
     #[test]

@@ -132,6 +132,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         table_access: result.table_access,
         tlas_bindings: result.tlas_bindings,
         hw_rt_ray_query: result.hw_rt_ray_query,
+        slot_memory_read_only: result.slot_memory_read_only,
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {
@@ -348,6 +349,7 @@ fn check_wave32_lane_reads(warp: bool, broadcast: bool) {
         table_access,
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
+        slot_memory_read_only: false,
     };
     let (root, pso) = host
         .compute_pipeline(&shader)
