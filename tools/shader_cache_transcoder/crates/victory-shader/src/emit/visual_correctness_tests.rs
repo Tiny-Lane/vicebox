@@ -418,11 +418,22 @@ fn lds_bounds_clamps_oob_reads_to_zero_and_drops_oob_writes_on_gpu() {
         0x8005_0700,
         0xE070_0008, // buffer_store_dword v5 -> UAV[2]
         0x8005_0500,
+        0x7E10_02FF, // v_mov_b32 v8, 32768 (past host capacity)
+        32768,
+        0xD834_0000, // ds_write_b32 v8, v4 (must drop)
+        0x0000_0408,
+        0xD8D8_0000, // ds_read_b32 v9, v8 (must return 0)
+        0x0900_0008,
+        0xE070_000C, // buffer_store_dword v9 -> UAV[3]
+        0x8005_0900,
         0xBF81_0000, // s_endpgm
     ];
 
     TEST_LDS_BOUNDS.set(Some(true));
     let shader = build_cs(&words, [1, 1, 1], 1, false).expect("lds_bounds cs translates");
+    let repaired = with_program("38a65783327c30b6", || {
+        build_cs(&words, [1, 1, 1], 1, false).expect("face LDS extent repair translates")
+    });
     TEST_LDS_BOUNDS.set(None);
 
     let views = [
@@ -442,6 +453,18 @@ fn lds_bounds_clamps_oob_reads_to_zero_and_drops_oob_writes_on_gpu() {
         assert_eq!(got[0], 0x1111_2222, "{label}: OOB LDS write must not clobber last valid dword");
         assert_eq!(got[1], 0, "{label}: OOB LDS read must return 0");
         assert_eq!(got[2], 0, "{label}: OOB LDS atomic must return 0");
+        assert_eq!(got[3], 0, "{label}: address past host capacity must return 0");
+    }
+    // The same shader under the legacy face exemption must really allocate
+    // the inferred extra dword, including the lane-derived address at 512.
+    // The address beyond the host limit is still invalid; no scratch alias.
+    let repaired_results = run(&repaired, &views);
+    assert!(!repaired_results.is_empty(), "neither hardware nor WARP ran");
+    for (label, got) in repaired_results {
+        assert_eq!(got[0], 0x1111_2222, "{label}: original LDS remains intact");
+        assert_eq!(got[1], 0xBD5B_7DDE, "{label}: repaired LDS write and atomic are visible");
+        assert_eq!(got[2], 0xDEAD_BEEF, "{label}: repaired atomic returns old value");
+        assert_eq!(got[3], 0, "{label}: exemption cannot access past host capacity");
     }
 }
 

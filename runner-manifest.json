@@ -49,34 +49,6 @@
     "default_env": {
       "PC_COMPAT_XCRDAPI_BCPACK_DECODE": "1",
       "PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK": "1"
-    },
-    "presets": {
-      "raw_views_candidate": {
-        "require_console_profile": "XSS",
-        "require_upscaler_mode": "Off",
-        "lock_upscaler_off": true,
-        "shader_pack": "runner/build/shader_candidate_mesh71_rawviews/shaders_rtx4070.pcshp",
-        "pso_cache_dir": "runner/build/shader_candidate_mesh71_rawviews",
-        "pack_abi_check": {
-          "magic": "PCSHPK01",
-          "version": 1,
-          "view_heap_limit": 499999,
-          "raw_views_base": 500000
-        }
-      },
-      "raw_views_precise_direct_heap": {
-        "require_console_profile": "XSS",
-        "require_upscaler_mode": "Off",
-        "lock_upscaler_off": true,
-        "shader_pack": "runner/build/shader_candidate_precise_direct_heap_v3/shaders_rtx4070.pcshp",
-        "pso_cache_dir": "runner/build/shader_candidate_mesh71_rawviews",
-        "pack_abi_check": {
-          "magic": "PCSHPK01",
-          "version": 1,
-          "view_heap_limit": 499999,
-          "raw_views_base": 500000
-        }
-      }
     }
   },
   "passive": {

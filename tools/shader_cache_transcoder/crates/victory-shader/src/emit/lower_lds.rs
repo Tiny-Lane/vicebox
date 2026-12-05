@@ -7,11 +7,9 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg, Value};
 use crate::native::StageIo;
 
-/// Compute shader programs (16-hex BLAKE3 container prefixes) whose shared-memory
-/// accesses legitimately extend past the header's declared LDS size (facial compute
-/// graph matrix/dot/reduction passes and blend-shape normal rebuilders). Exempting
-/// them from LDS bounds clamping preserves cutscene faces while keeping bounds on
-/// every other compute shader.
+/// Historical facial compute-graph / blend-shape LDS repair candidates (16-hex
+/// BLAKE3 container prefixes). Membership permits conservative extent inference;
+/// it does not establish that every access beyond metadata is legitimate.
 const FACE_PROGRAMS: [&str; 25] = [
     "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
     "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
@@ -73,7 +71,8 @@ pub(crate) fn current_program() -> String {
     PROGRAM.with(|p| p.borrow().clone())
 }
 
-/// Returns how many LDS accesses were clamped during the current [`with_program`] scope.
+/// Returns how many LDS accesses used the strict metadata-bound policy during
+/// the current [`with_program`] scope. Repaired extents still have runtime guards.
 pub fn lds_clamped() -> u32 {
     CLAMPED.get()
 }
@@ -304,10 +303,9 @@ fn lds_bounds_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_LDS_MESH_FREE` (default on; `=0` off): mesh shaders on RDNA2 place
-/// vertex/primitive output storage past `ms.lds_bytes`, so clamping their LDS
-/// addresses zeroes meshlet outputs. Defaulting mesh shaders to unclamped fixes
-/// hollow meshlets while keeping strict bounds on compute shaders.
+/// `VICTORY_LDS_MESH_FREE` (default on; `=0` off): permit allocation repair
+/// for mesh shaders whose reachable LDS addresses exceed the metadata extent.
+/// Never bypass the actual allocated extent or the host's shared-memory limit.
 pub fn lds_mesh_free() -> bool {
     #[cfg(test)]
     if let Some(on) = lower_lds_tests::TEST_LDS_MESH_FREE.get() {
@@ -341,6 +339,156 @@ fn lds_bounds_exempt() -> bool {
             })
         }
     }
+}
+
+/// Repair an underestimated LDS extent for the existing mesh/face policy only.
+/// Infer bounded address expressions before reserving any translator scratch.
+/// Unknown addresses still use the runtime bounds check, rather than accessing
+/// undefined host memory. The bounds describe unsigned values, not signed ones.
+pub(super) fn repaired_title_lds(parts: &super::Parts<'_>, declared: u32, max_dwords: u32) -> u32 {
+    let eligible = match parts.native.io {
+        StageIo::Ms(_) => lds_mesh_free(),
+        StageIo::Cs(_) => lds_bounds_exempt(),
+        _ => false,
+    };
+    if !eligible || declared > max_dwords {
+        return declared;
+    }
+
+    use std::collections::HashMap;
+    let mut bounds = HashMap::<Value, u32>::new();
+    if let StageIo::Cs(cs) = parts.native.io {
+        for &(v, input) in &parts.io.inputs {
+            if let crate::io::Input::ThreadIdInGroup(c) = input {
+                if let Some(&n) = cs.threads.get(usize::from(c)) {
+                    bounds.insert(v, n.saturating_sub(1));
+                }
+            }
+        }
+    }
+    let operand_bound = |inst: &Inst, op: &Operand, bounds: &HashMap<Value, u32>| {
+        match *op {
+            Operand::Literal(n) => Some(n),
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Vector { reg, .. } => bounds.get(&inst.read(Reg::V(reg))?).copied(),
+            Operand::Scalar { code, .. } => bounds.get(&inst.read(Reg::S(code))?).copied(),
+            _ => None,
+        }
+    };
+    let constant = |op: &Operand| match *op {
+        Operand::Literal(n) => Some(n),
+        Operand::Const(c) => crate::resource::inline(c),
+        _ => None,
+    };
+    // A limited fixed-point walk handles forward definitions and acyclic
+    // joins. A cyclic/unrecognised address stays unknown and is guarded.
+    for _ in 0..8 {
+        let mut changed = false;
+        for block in &parts.p.blocks {
+            for phi in &block.phis {
+                if bounds.contains_key(&phi.value) {
+                    continue;
+                }
+                let mut hi = 0;
+                if !phi.args.is_empty() && phi.args.iter().all(|v| {
+                    if let Some(&n) = bounds.get(v) { hi = hi.max(n); true } else { false }
+                }) {
+                    bounds.insert(phi.value, hi);
+                    changed = true;
+                }
+            }
+            for inst in &block.insts {
+                let (dst, hi) = match &inst.fields {
+                    Fields::Valu(op) if op.sdwa.is_none() && op.dpp.is_none()
+                        && op.neg == 0 && op.abs == 0 && op.omod == 0 && !op.clamp => {
+                        let at = |i: usize| operand_bound(inst, op.src.get(i)?, &bounds);
+                        let k = |i: usize| constant(op.src.get(i)?);
+                        let shift = |n: u32, s: u32| u32::try_from(u64::from(n) << (s & 31)).ok();
+                        let hi = (|| match inst.name() {
+                            "v_mov_b32" => at(0),
+                            "v_add_nc_u32" | "v_add_co_u32" => at(0)?.checked_add(at(1)?),
+                            "v_mul_lo_u32" => at(0)?.checked_mul(at(1)?),
+                            "v_lshlrev_b32" => shift(at(1)?, k(0)?),
+                            "v_lshrrev_b32" => Some(at(1)? >> (k(0)? & 31)),
+                            "v_lshl_add_u32" => shift(at(0)?, k(1)?)?.checked_add(at(2)?),
+                            "v_and_b32" => match (at(0), at(1)) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            },
+                            _ => None,
+                        })();
+                        (op.dst.as_ref(), hi)
+                    }
+                    Fields::Sop { dst, src, imm } => {
+                        let hi = match inst.name() {
+                            "s_mov_b32" => src.first().and_then(|op| operand_bound(inst, op, &bounds)),
+                            "s_movk_i32" => imm.map(|n| (n as i16 as i32) as u32),
+                            _ => None,
+                        };
+                        (dst.as_ref(), hi)
+                    }
+                    _ => (None, None),
+                };
+                let (Some(dst), Some(hi)) = (dst, hi) else { continue; };
+                let reg = match *dst {
+                    Operand::Vector { reg, dwords: 1 } => Reg::V(reg),
+                    Operand::Scalar { code, dwords: 1 } => Reg::S(code),
+                    _ => continue,
+                };
+                // A predicated write may retain an older VGPR value. The
+                // inferred extent is only an allocation hint, never a proof
+                // that later dynamic accesses can omit the runtime guard.
+                if let Some(v) = inst.write(reg) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = bounds.entry(v) {
+                        e.insert(hi);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+
+    let mut required = declared;
+    let mut unresolved = 0u32;
+    let mut beyond_host = 0u32;
+    for inst in parts.p.blocks.iter().flat_map(|b| &b.insts) {
+        let Fields::Ds { addr: Some(addr), offset0, offset1, gds: false, .. } = &inst.fields
+            else { continue; };
+        let name = inst.name();
+        if name.contains("permute") || name.starts_with("ds_swizzle") {
+            continue;
+        }
+        let Some(base) = operand_bound(inst, addr, &bounds) else {
+            unresolved += 1;
+            continue;
+        };
+        let width = match name.rsplit('_').next() {
+            Some("b64") => 2, Some("b96") => 3, Some("b128") => 4, _ => 1,
+        };
+        let offset = if name.starts_with("ds_read2") || name.starts_with("ds_write2") {
+            u32::from((*offset0).max(*offset1)) * width * 4 *
+                if name.contains("st64") { 64 } else { 1 }
+        } else {
+            u32::from(*offset0) | (u32::from(*offset1) << 8)
+        };
+        let Some(last) = base.checked_add(offset).and_then(|n| n.checked_add(4 * (width - 1))) else {
+            beyond_host += 1;
+            continue;
+        };
+        let end = (last >> 2) + 1;
+        if end <= max_dwords {
+            required = required.max(end);
+        } else {
+            beyond_host += 1;
+        }
+    }
+    if std::env::var_os("VICTORY_LDS_ALLOC_WHY").is_some_and(|v| v != "0") {
+        eprintln!("LDS-ALLOC {} {:?} declared={} required={} max={} unresolved={} beyond_host={}",
+            current_program(), parts.native.stage, declared * 4, required * 4,
+            max_dwords * 4, unresolved, beyond_host);
+    }
+    required
 }
 
 /// `VICTORY_LDS_FIRST_INIT` (default on; `=0` off): execute thread-0 constant
@@ -554,17 +702,18 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if self.s.lds_dwords == 0 {
+        if self.s.title_lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        let limit = if lds_bounds_on()
-            && !lds_bounds_exempt()
-            && !(self.s.mesh.is_some() && lds_mesh_free())
-            && self.s.title_lds_dwords > 0
-        {
-            CLAMPED.set(CLAMPED.get() + 1);
-            CLAMPED_MESH.set(self.s.mesh.is_some());
+        let limit = if lds_bounds_on() && self.s.title_lds_dwords > 0 {
+            // Exempt programs may extend their title allocation before lowering,
+            // but must still respect it (scratch follows this exact boundary).
+            // CLAMPED counts the legacy strict-metadata policy, not this guard.
+            if !lds_bounds_exempt() && !(self.s.mesh.is_some() && lds_mesh_free()) {
+                CLAMPED.set(CLAMPED.get() + 1);
+                CLAMPED_MESH.set(self.s.mesh.is_some());
+            }
             self.s.title_lds_dwords
         } else {
             0

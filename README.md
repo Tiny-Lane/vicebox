@@ -8,7 +8,7 @@ The original title directory (`game_scarlett_master.exe` v1.0.2.1, `layout_*_xs.
 
 | Directory / File | Output / Role |
 | --- | --- |
-| `runner-manifest.json` | Declarative Americas v1.0.2.1 launch, mapped-package, preset (`raw_views_candidate`, `raw_views_precise_direct_heap`), and passive playtest configuration consumed by `boxpcxs-runner` |
+| `runner-manifest.json` | Declarative Americas v1.0.2.1 launch, mapped-package, and passive playtest configuration consumed by `boxpcxs-runner` |
 | `title_hooks/` | `vicebox_title_hooks.dll` implementing `BoxPcXsTitleHooksV1` for `game_scarlett_master.exe` v1.0.2.1 (CPU ISA hot-patches, FSR/RT-pool hooks, streaming-page globals, display memory reservation, opt-in XMem audit probe) |
 | `config/` | Runtime settings template (`pc_compat_settings.ini`) and input scenario schedules (`scenarios/opening_and_gameplay.json`) |
 | `launcher_gui/` | WPF (.NET 9) launcher and settings editor (`PcCompatLauncher.exe`), invoking `boxpcxs-runner` with `runner-manifest.json` |
@@ -43,7 +43,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 ## Launch, Playtest & Prewarm (via `boxpcxs-runner`)
 
-All mapped launch, diagnostic capture, passive playtest, telemetry reporting, and offline PSO prewarming live in `../boxpcxs-runner` and are driven directly by `./runner-manifest.json`:
+`../boxpcxs-runner` uses `./runner-manifest.json` for launch, playtest, telemetry, and PSO prewarming. Generate the shader pack before launching or prewarming against a clean cache. The manifest uses `cache/translated_shaders_rtx4070/` for both the pack and the generated PSO cache. See the [shader transcoder guide](tools/shader_cache_transcoder/README.md).
 
 ```powershell
 # One-click playable launch (NoDebugger + NoDebugLayer + NoTrace + KB/Mouse pass-through)
@@ -54,9 +54,6 @@ pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json
 
 # Automated playtest via boxpcxs-host.exe
 pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action test -NativeHost -Duration 150
-
-# XSS Raw Views + precise direct-heap candidate regression preset
-pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action test -ConsoleProfile XSS -UpscalerMode Off -Preset raw_views_precise_direct_heap -Duration 150
 
 # Read-only analysis of an existing verification directory
 pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action analyze -AnalyzeDir .\runner\build\<verify_dir>

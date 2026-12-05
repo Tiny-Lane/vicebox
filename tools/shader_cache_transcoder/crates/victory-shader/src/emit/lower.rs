@@ -1281,7 +1281,7 @@ impl<'a> Lower<'a> {
             s.lds_dwords = if rq_plan.has_lifted_loops() && !has_live_lds {
                 0
             } else {
-                cs.lds_bytes() / 4
+                lower_lds::repaired_title_lds(x, cs.lds_bytes() / 4, 8192 - u32::from(waves > 1))
             };
             s.title_lds_dwords = s.lds_dwords;
             if waves > 1 {
@@ -1302,7 +1302,14 @@ impl<'a> Lower<'a> {
             s.lds_dwords = if rq_plan.has_lifted_loops() && !has_live_lds {
                 0
             } else {
-                cs.lds_bytes() / 4
+                // Reserve space for the worst-case exchange and wave ticket before
+                // extending the title LDS. The actual scratch offsets follow it.
+                let scratch = if x.native.wave64 && host_max_wave() == 32 {
+                    1 + 2 * cs.threads.iter().product::<u32>().div_ceil(64)
+                } else {
+                    1
+                };
+                lower_lds::repaired_title_lds(x, cs.lds_bytes() / 4, 8192u32.saturating_sub(scratch))
             };
             s.title_lds_dwords = s.lds_dwords;
             let has_live_wide = x
@@ -1498,7 +1505,9 @@ impl<'a> Lower<'a> {
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            // D3D12 mesh groupshared memory is capped at 28 KiB, independently
+            // of the mesh output storage limit (32 KiB).
+            s.lds_dwords = lower_lds::repaired_title_lds(x, ms.lds_bytes.div_ceil(4), 7168);
             s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,

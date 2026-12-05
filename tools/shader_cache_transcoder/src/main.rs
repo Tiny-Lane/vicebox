@@ -1302,10 +1302,15 @@ fn main() {
     if let Some(ref fpath) = filter_hashes {
         let text = fs::read_to_string(fpath).expect("read --filter-hashes");
         let mut wanted = HashSet::<[u8; 32]>::new();
+        let mut wanted_blake3 = HashSet::<String>::new();
         for line in text.lines() {
             for tok in line.split(|c: char| c.is_whitespace() || c == '=' || c == ',') {
                 if let Some(sha) = decode_sha256(tok) {
                     wanted.insert(sha);
+                } else if let Some(prefix) = tok.strip_prefix("blake3:") {
+                    assert!(prefix.len() == 16 && prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "expected 16 hexadecimal digits after blake3:");
+                    wanted_blake3.insert(prefix.to_ascii_lowercase());
                 }
             }
         }
@@ -1315,8 +1320,9 @@ fn main() {
                 wanted.insert(pixel);
             }
         }
-        containers.retain(|c| wanted.contains(&c.sha256));
-        println!("Filtered to {} containers matching {} hashes from {} and explicit pipeline dependencies", containers.len(), wanted.len(), fpath.display());
+        containers.retain(|c| wanted.contains(&c.sha256) ||
+            (!wanted_blake3.is_empty() && wanted_blake3.contains(&emit::blake3_hash16(&c.bytes))));
+        println!("Filtered to {} containers matching {} SHA-256 hashes and {} BLAKE3 prefixes from {} and explicit pipeline dependencies", containers.len(), wanted.len(), wanted_blake3.len(), fpath.display());
     }
     let lds_mesh_free = emit::lds_mesh_free();
     let face_lds_exempt_matched = containers

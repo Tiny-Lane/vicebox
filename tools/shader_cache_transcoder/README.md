@@ -89,7 +89,9 @@ Optional offline generation flags:
   `bvh_empty_branch` user-data lowering (`bit10` in `featureMask`, `bit3` in
   `targetFlags`).
 - `-FilterHashes <file>` (`--filter-hashes`): restricts translation to containers
-  whose SHA-256 appears in `<file>` (for targeted audit verification).
+  whose SHA-256 appears in `<file>` (for targeted audit verification). A
+  `blake3:` token followed by 16 hexadecimal digits also matches the
+  container's BLAKE3 prefix, as used by the facial LDS diagnostics.
   Explicit `--mesh-pairs` and `--rect-pairs` also retain both referenced shader
   containers, so filtering cannot remove the other stage of an observed pair.
 
