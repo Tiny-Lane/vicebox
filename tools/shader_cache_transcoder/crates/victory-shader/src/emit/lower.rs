@@ -239,8 +239,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// (NVIDIA): before, its lanes past the count ran in the last group, counted in wave
 /// operations and stored. Its threads past the count stay for the halves' group barriers
 /// and are left out of memory accesses, EXEC's ballots and the wave's reductions
-/// (`Lower::partial_active`). Off: as before. A translation switch: the shader cache keys
-/// it (`shader_cache.rs`).
+/// (`Lower::partial_active`). Off by default.
 pub fn counted_halves() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_COUNTED_HALVES.get() {
@@ -266,8 +265,7 @@ thread_local! {
 /// same notes (the host reads them after the dispatch; no shader reads them). What changes:
 /// no branch and no store between one access and the next, so the loads of a record can be
 /// issued together. Inside a guarded region (a value made there does not reach the block's
-/// end) the note is stored at once, as before. Off: as before. A translation switch: the
-/// shader cache keys every `VICTORY_*` name of this crate.
+/// end) the note is stored at once, as before. Off by default.
 pub fn fault_note_once() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_FAULT_NOTE_ONCE.get() {
@@ -282,7 +280,7 @@ pub fn fault_note_once() -> bool {
 /// field: base + 64, + 76, + 80 ...) uses that access's directory entry when its page is the
 /// same one (compared per lane), and looks its own page up, in a branch, only where it is
 /// another. Exact: the entry is the page's, and the directory does not change in a dispatch.
-/// Off: as before. A translation switch (the shader cache keys it).
+/// Off by default.
 pub fn base_reuse() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_BASE_REUSE.get() {
@@ -906,13 +904,6 @@ thread_local! {
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
-}
-
-/// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5130,6 +5121,12 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let lane = if self.exchange.is_some() || self.twin.is_some() {
             self.console_lane()
+        } else if self.halves.is_some() && hi.is_some() {
+            // Row-local operations can split a console wave without an exchange.
+            // Its upper host wave still takes its EXEC or VCC bit from the high word.
+            let thread = self.console_thread();
+            let mask = self.s.m.i32(63);
+            self.s.m.bin(self.s.entry, Bin::And, thread, mask)
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
         };
@@ -11407,10 +11404,17 @@ impl<'a> Lower<'a> {
                 return Err("a comparison sample of 16-bit coordinates or several channels");
             }
             let mut sampler_choice: Option<(V, Vec<u32>)> = None;
+            let mut static_sampler = match ss {
+                Source::Constant(words) => words.get(..4).and_then(|w| w.try_into().ok()),
+                _ => None,
+            };
             let sh = match ss {
                 Source::Phi { block, args } => {
                     match self.sampler_phi_choice(*block, args, cmp, 8) {
-                        Ok((None, regs)) => self.s.sampler_handle(self.cur, regs[0]),
+                        Ok((None, regs)) => {
+                            static_sampler = Some(self.samplers[regs[0] as usize]);
+                            self.s.sampler_handle(self.cur, regs[0])
+                        }
                         Ok((Some(idx), regs)) => {
                             let first = self.s.sampler_handle(self.cur, regs[0]);
                             sampler_choice = Some((idx, regs));
@@ -11757,9 +11761,9 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // The level is rounded to a whole one. Only zero
+                        // static borders are implemented here; other address
+                        // modes use the edge texel.
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -11784,7 +11788,12 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
-                        let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        let ch = dmask.trailing_zeros();
+                        let zero_border = static_sampler
+                            .map(|words| super::sampler::StaticSampler::zero_border_axes(words, ch))
+                            .unwrap_or([false; 2]);
+                        let in_bounds = self.s.m.bool(true);
+                        let (mut lo, mut hi) = ([(iu, in_bounds); 2], [(iu, in_bounds); 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
@@ -11797,16 +11806,22 @@ impl<'a> Lower<'a> {
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
                             for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
+                                // Check the original coordinate, but keep the
+                                // float-to-integer conversion and load in range.
+                                if zero_border[k] {
+                                    let lower = self.s.m.cmp(c, pred::OGE, x, zero);
+                                    let upper = self.s.m.cmp(c, pred::OLT, x, n);
+                                    slot.1 = self.s.m.bin(c, Bin::And, lower, upper);
+                                }
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
-                                *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
+                                slot.0 = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
-                        let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
                         let mut read = None;
                         let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        for (slot, ((x, in_x), (y, in_y))) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
@@ -11816,6 +11831,10 @@ impl<'a> Lower<'a> {
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
+                            if zero_border[0] || zero_border[1] {
+                                let valid = self.s.m.bin(c, Bin::And, in_x, in_y);
+                                *slot = self.s.m.select(c, valid, *slot, zero);
+                            }
                             read = Some(r);
                         }
                         gathered = Some(g);

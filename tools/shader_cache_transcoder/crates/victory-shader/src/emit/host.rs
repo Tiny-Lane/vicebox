@@ -523,6 +523,8 @@ impl Host {
 
 /// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
+    use super::bitcode::{Attr, Term};
+
     let inputs = sig(&ps.dxil, FourCC::ISG1)?;
     let mut outputs: Vec<SigElement> = inputs
         .into_iter()
@@ -548,31 +550,9 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
             half: false,
         });
     }
-    Ok(stub(false, outputs))
-}
-
-/// A pixel shader that reads nothing and writes target 0.
-pub fn stub_ps() -> HostShader {
-    let target = SigElement {
-        name: "SV_Target".into(),
-        index: 0,
-        kind: 16,
-        comp: 9,
-        interp: 0,
-        row: Some(0),
-        col: 0,
-        cols: 4,
-        usage: 0,
-        half: false,
-    };
-    stub(true, vec![target])
-}
-
-fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
-    use super::bitcode::{Attr, Term};
-    let mut s = super::shader::Shader::new(pixel);
+    let mut s = super::shader::Shader::new(false);
     let b = s.entry;
-    for (id, e) in outputs.iter().enumerate() {
+    for (id, e) in outputs.iter_mut().enumerate() {
         for col in 0..e.cols {
             let (suffix, zero) = if e.comp == 9 {
                 (".f32", s.m.f32(0))
@@ -589,21 +569,12 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
                 &args,
             );
         }
+        e.usage = (1 << e.cols) - 1;
     }
-    s.outputs = outputs
-        .into_iter()
-        .map(|mut e| {
-            e.usage = (1 << e.cols) - 1;
-            e
-        })
-        .collect();
+    s.outputs = outputs;
     s.m.terminate(b, Term::Ret);
-    HostShader {
-        stage: if pixel {
-            crate::native::HwStage::Ps
-        } else {
-            crate::native::HwStage::Vs
-        },
+    Ok(HostShader {
+        stage: crate::native::HwStage::Vs,
         dxil: s.finish(),
         user_data: Vec::new(),
         samplers: Vec::new(),
@@ -617,7 +588,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         table_access: Default::default(),
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
-    }
+    })
 }
 
 /// A root argument for [`Host::draw`].

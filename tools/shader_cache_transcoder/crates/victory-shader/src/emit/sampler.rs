@@ -34,6 +34,17 @@ pub struct StaticSampler {
 impl Eq for StaticSampler {}
 
 impl StaticSampler {
+    /// Returns the spatial axes that use a known zero border for this component.
+    pub(super) fn zero_border_axes(w: [u32; 4], component: u32) -> [bool; 2] {
+        // Inspect the native border type before custom colours are approximated.
+        let zero = match w[3] >> 30 {
+            0 => true,          // transparent black
+            1 => component < 3, // opaque black
+            _ => false,
+        };
+        [0, 3].map(|shift| zero && ((w[0] >> shift) & 7) == 6)
+    }
+
     /// Clamps `mip_lod_bias` to D3D12's valid `[-16.0, 15.99]` range,
     /// replacing `NaN` with `0.0`.
     pub fn clamp_mip_lod_bias(bias: f32) -> f32 {

@@ -1,7 +1,13 @@
 //! Synthetic row permutations on hosts supporting waves of at least 32 lanes.
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+};
+
+use super::bitcode::{Attr, Bin, Term, pred};
 use super::host::{Dispatch, Host, Root, View};
-use super::{HostShader, lower, validator};
+use super::shader::{Shader, flags};
+use super::{DirectHeapUsage, HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -10,6 +16,21 @@ use crate::{ShaderError, io, ir, resource, structure};
 const THREADS: u32 = 128;
 const OLD: u32 = 42;
 const BASE: u32 = 0x1234_0000;
+
+fn wave_options(host: &Host) -> D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: options is the correctly sized output for this feature query.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+            .expect("wave capabilities");
+    }
+    options
+}
 
 fn native(cross: bool, fi: bool, bc: bool, alias: bool, wave64: bool) -> NativeProgram {
     let mov = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
@@ -145,7 +166,9 @@ fn permlane_ignores_upper_opsel_bits() {
         *word |= extra_opsel << 11;
         prog.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let shader = lowered(&prog, 32).expect("permlane with upper OP_SEL bits should lower");
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
@@ -173,6 +196,258 @@ fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
     ));
 }
 
+/// Direct DXIL control for the translated row tests. Each lane reads a different
+/// lane selected at runtime and writes its observed wave width and readback.
+#[test]
+fn wave32_hardware_reports_width_and_supports_dynamic_lane_reads() {
+    check_wave32_lane_reads(false, false);
+}
+
+#[test]
+#[ignore = "explicit diagnostic for WARP dynamic WaveReadLaneAt miscompilation"]
+fn wave32_warp_reports_width_and_supports_dynamic_lane_reads() {
+    check_wave32_lane_reads(true, false);
+}
+
+#[test]
+#[ignore = "standalone WARP fixed-source broadcast experiment"]
+fn wave32_warp_supports_lane_reads_with_fixed_broadcasts() {
+    check_wave32_lane_reads(true, true);
+}
+
+fn check_wave32_lane_reads(warp: bool, broadcast: bool) {
+    const WAVE: u32 = 32;
+    const FIXED_PICK: u32 = 13;
+    let backend = if warp { "WARP" } else { "hardware" };
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !warp && std::env::var_os("VICTORY_WARP").is_some_and(|value| value == "1") {
+        eprintln!("hardware probe requires the hardware adapter; skipped with VICTORY_WARP=1");
+        return;
+    }
+    let Ok(host) = Host::new(warp) else {
+        eprintln!("no SM 6.6 {backend} device; skipped");
+        return;
+    };
+    let waves = wave_options(&host);
+    if !waves.WaveOps.as_bool()
+        || !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&WAVE)
+    {
+        eprintln!("{backend} cannot run WaveSize(32); skipped");
+        return;
+    }
+
+    let mut s = Shader::new(false);
+    s.threads = Some([THREADS, 1, 1]);
+    s.wave_size = Some(WAVE);
+    s.flags |= flags::WAVE_OPS;
+    let b = s.entry;
+    let ty = s.t.i32;
+    let width = s.op(b, "waveGetLaneCount", Attr::ReadNone, ty, 112, &[]);
+    let lane = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, ty, 111, &[]);
+    let k5 = s.m.i32(5);
+    let k7 = s.m.i32(7);
+    let k31 = s.m.i32(WAVE - 1);
+    let base = s.m.i32(BASE);
+    let pick = s.m.bin(b, Bin::Mul, lane, k5);
+    let pick = s.m.bin(b, Bin::Add, pick, k7);
+    let pick = s.m.bin(b, Bin::And, pick, k31);
+    let value = s.m.bin(b, Bin::Add, lane, base);
+    let read = if broadcast {
+        // Every lane participates here, so every constant source is active.
+        let mut result = value;
+        for source in 0..WAVE {
+            let source = s.m.i32(source);
+            let read = s.op(
+                b,
+                "waveReadLaneAt.i32",
+                Attr::NoUnwind,
+                ty,
+                117,
+                &[value, source],
+            );
+            let selected = s.m.cmp(b, pred::EQ, pick, source);
+            result = s.m.select(b, selected, read, result);
+        }
+        result
+    } else {
+        s.op(
+            b,
+            "waveReadLaneAt.i32",
+            Attr::NoUnwind,
+            ty,
+            117,
+            &[value, pick],
+        )
+    };
+    let fixed = s.m.i32(FIXED_PICK);
+    let fixed_read = s.op(
+        b,
+        "waveReadLaneAt.i32",
+        Attr::NoUnwind,
+        ty,
+        117,
+        &[value, fixed],
+    );
+    let flat = s.op(
+        b,
+        "flattenedThreadIdInGroup.i32",
+        Attr::ReadNone,
+        ty,
+        96,
+        &[],
+    );
+    let stride = s.m.i32(16);
+    let address = s.m.bin(b, Bin::Mul, flat, stride);
+    let slot = s.m.i32(0);
+    let uav = s.heap_handle_at(
+        b,
+        slot,
+        false,
+        false,
+        (11 | 0x1000, 0),
+        true,
+        DirectHeapUsage {
+            resource_heap_buffer_uav: true,
+            ..Default::default()
+        },
+        &[],
+    );
+    let unused = s.m.undef(ty);
+    let mask = s.m.i8(0xF);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[
+            uav, address, unused, width, lane, fixed_read, read, mask, align,
+        ],
+    );
+    s.m.terminate(b, Term::Ret);
+    let (mut dxil, direct_heap, table_access) = s.finish_with_usage();
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut dxil)
+            .expect("native wave probe DXIL validation");
+    }
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        direct_heap,
+        table_access,
+        tlas_bindings: Vec::new(),
+        hw_rt_ray_query: false,
+    };
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .expect("native Wave32 pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0]))],
+                views: &[View::RawUav(4 * THREADS)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("native Wave32 dispatch");
+    let mut seen = [0u32; WAVE as usize];
+    let mut wrong = Vec::new();
+    for (thread, words) in out[0].chunks_exact(4).enumerate() {
+        let lane = words[1];
+        if lane < WAVE {
+            seen[lane as usize] += 1;
+        }
+        let pick = (5 * lane + 7) & (WAVE - 1);
+        if words[0] != WAVE || lane >= WAVE || words[2..] != [BASE + FIXED_PICK, BASE + pick] {
+            wrong.push((thread, words));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{backend} Wave32: wrong [width, lane, fixed read, dynamic read] in {} threads, first four {:x?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(4)]
+    );
+    assert_eq!(seen, [THREADS / WAVE; WAVE as usize]);
+    eprintln!(
+        "{backend} Wave32: all {THREADS} threads read both fixed and dynamic lanes at width {WAVE}"
+    );
+}
+
+#[test]
+fn permlane_split_wave64_uses_each_halfs_exec_word() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let waves = wave_options(&host);
+    if !waves.WaveOps.as_bool() || !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32)
+    {
+        eprintln!("hardware cannot run WaveSize(32); skipped");
+        return;
+    }
+    let shader =
+        lowered(&native(true, false, true, false, true), 32).expect("lower split Wave64 permlane");
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .expect("split Wave64 permlane pipeline");
+    for masks in [[0x0001_0021u32, 0x0084_0014], [0, 0x0002_0002]] {
+        // The identity selectors in the opcode read the same column in the other row.
+        let constants = [0x7654_3210, 0xFEDC_BA98, masks[0], masks[1]];
+        let mut ud = vec![0; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants {
+                ud[u.index as usize] = constants[u.dword as usize];
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(THREADS)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch split Wave64 permlane");
+        let active = |t: u32| masks[((t >> 5) & 1) as usize] & (1 << (t & 31)) != 0;
+        for t in 0..THREADS {
+            let src = t ^ 16;
+            let want = if !active(t) {
+                OLD
+            } else if active(src) {
+                BASE + src
+            } else {
+                0
+            };
+            assert_eq!(
+                out[0][t as usize], want,
+                "EXEC masks {masks:x?}, thread {t}"
+            );
+        }
+    }
+    eprintln!("split Wave64 permlane: all 128 threads match the asymmetric EXEC oracle");
+}
+
 #[test]
 fn permlane_rows_and_inactive_sources() {
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -184,18 +459,7 @@ fn permlane_rows_and_inactive_sources() {
             eprintln!("no SM 6.6 {backend}; skipped");
             continue;
         };
-        let mut options =
-            windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        // SAFETY: options is the correctly sized output for this feature query.
-        unsafe {
-            host.device
-                .CheckFeatureSupport(
-                    windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS1,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-                .expect("wave capabilities");
-        }
+        let options = wave_options(&host);
         eprintln!(
             "{backend} waves {}..{}",
             options.WaveLaneCountMin, options.WaveLaneCountMax

@@ -150,7 +150,6 @@ pub(crate) mod flags {
 }
 
 /// DXIL SM 6.6 `RayQuery` opcodes (`dx.op.allocateRayQuery` / `dx.op.rayQuery_*`).
-#[allow(dead_code)]
 pub(crate) mod rq_op {
     pub const ALLOCATE: u32 = 178;
     pub const TRACE_RAY_INLINE: u32 = 179;
@@ -167,23 +166,17 @@ pub(crate) mod rq_op {
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
     pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
     pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
-    pub const RAY_FLAGS: u32 = 195;
-    pub const WORLD_RAY_ORIGIN: u32 = 196;
-    pub const WORLD_RAY_DIRECTION: u32 = 197;
-    pub const RAY_T_MIN: u32 = 198;
     pub const CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
     pub const COMMITTED_RAY_T: u32 = 200;
     pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
     pub const CANDIDATE_INSTANCE_ID: u32 = 202;
     pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
     pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
-    pub const CANDIDATE_OBJ_RAY_ORIGIN: u32 = 205;
     pub const CANDIDATE_OBJ_RAY_DIRECTION: u32 = 206;
     pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
     pub const COMMITTED_INSTANCE_ID: u32 = 208;
     pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
-    pub const COMMITTED_OBJ_RAY_ORIGIN: u32 = 211;
     pub const COMMITTED_OBJ_RAY_DIRECTION: u32 = 212;
     pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
     pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;

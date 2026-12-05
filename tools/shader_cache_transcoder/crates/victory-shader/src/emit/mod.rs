@@ -95,6 +95,8 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod gather_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -134,7 +136,7 @@ pub use link::{link_mesh, link_mesh_depth_only, mesh_fits, mesh_output_size};
 pub use sampler::StaticSampler;
 pub use lower::ray_query::{hw_rt, hw_rt_heap_tlas, set_hw_rt};
 pub use lower::{
-    blake3_hash16, host_settings, is_default_face_program, lds_clamped, lds_clamped_mesh,
+    blake3_hash16, is_default_face_program, lds_clamped, lds_clamped_mesh,
     lds_mesh_free, set_half_views, set_host_max_wave, set_host_rdna, with_program,
 };
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
@@ -156,8 +158,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`victory-gpu`'s does).
+/// such loops are what makes a frame slow.
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -170,8 +171,7 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
-/// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
-/// the shader cache keys on it.
+/// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`.
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
@@ -192,9 +192,6 @@ pub fn helper_own() -> bool {
 ///   them, so such programs compute wrong values). For one run that tells
 ///   whether a barrier is what stops the card: with it no run can stand in
 ///   a barrier.
-///
-/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
-/// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
@@ -205,8 +202,7 @@ pub fn group_sync() -> u8 {
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
-/// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
-/// translation: the shader cache keys on it.
+/// two fences (`VICTORY_BVH_FENCES=0`: they do not).
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
@@ -248,8 +244,7 @@ thread_local! {
 
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
-/// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
-/// cache keys on it.
+/// (`VICTORY_BVH_BOUNDS=0`: neither).
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
@@ -270,8 +265,6 @@ pub fn builder_bounds() -> bool {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
 ///
-/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
-/// does).
 /// Default shader optimization pass mask (`63`: `WIDE=0`, `HOIST=0`).
 pub const DEFAULT_SHADER_OPT: u32 = bitcode::opt::DEFAULT;
 /// Shader optimization bit enabling wide 4-dword raw loads (`64`, off by default).
@@ -317,8 +310,6 @@ pub fn shader_opt() -> u32 {
 /// without [`rdna::LEGACY`]. Tried and worth nothing there: `v_mad_f32` as one
 /// multiply-add, a fast reciprocal, scalar buffer loads of four dwords at once,
 /// a wave size for every compute program (32, 64, the console's).
-///
-/// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
@@ -354,52 +345,6 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(unset, |n| n & all)
-}
-
-/// The part of [`translation_fingerprint`] that is fixed for a process: the translator's
-/// source hash and the value of every `VICTORY_*` switch it reads (no host facts, which
-/// the shader cache adds per lookup). (portB)
-pub fn switch_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    out
-}
-
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
