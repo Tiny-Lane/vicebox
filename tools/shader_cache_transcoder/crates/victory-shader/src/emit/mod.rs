@@ -133,7 +133,10 @@ pub use bitcode::census;
 pub use link::{link_mesh, link_mesh_depth_only, mesh_fits, mesh_output_size};
 pub use sampler::StaticSampler;
 pub use lower::ray_query::{hw_rt, hw_rt_heap_tlas, set_hw_rt};
-pub use lower::{host_settings, set_half_views, set_host_max_wave, set_host_rdna};
+pub use lower::{
+    blake3_hash16, host_settings, is_default_face_program, lds_clamped, lds_clamped_mesh,
+    lds_mesh_free, set_half_views, set_host_max_wave, set_host_rdna, with_program,
+};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
@@ -628,11 +631,17 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let run = || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
+    };
+    if lower::current_program().is_empty() {
+        let hash = lower::blake3_hash16(container);
+        lower::with_program(&hash, run)
+    } else {
+        run()
     }
 }
 

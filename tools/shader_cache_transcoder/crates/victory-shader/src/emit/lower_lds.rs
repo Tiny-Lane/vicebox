@@ -1,17 +1,295 @@
 //! Lowering of LDS instructions and shared-memory atomic operations.
 
 use super::{EXEC, Lower, Why};
-use crate::emit::bitcode::{Bin, Term, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Term, V, pred};
+use crate::emit::shader::flags;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg, Value};
 use crate::native::StageIo;
+
+/// Compute shader programs (16-hex BLAKE3 container prefixes) whose shared-memory
+/// accesses legitimately extend past the header's declared LDS size (facial compute
+/// graph matrix/dot/reduction passes and blend-shape normal rebuilders). Exempting
+/// them from LDS bounds clamping preserves cutscene faces while keeping bounds on
+/// every other compute shader.
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+thread_local! {
+    /// The 16 lowercase hex digits of the container being translated on this thread.
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Number of LDS accesses clamped for the current program.
+    static CLAMPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the clamped LDS accesses belonged to a mesh shader.
+    static CLAMPED_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 pub(crate) mod lower_lds_tests {
     thread_local! {
         pub(crate) static TEST_LDS_BOUNDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(crate) static TEST_LDS_MESH_FREE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(crate) static TEST_LDS_BOUNDS_EXEMPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         pub(crate) static TEST_LDS_FIRST_INIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
+}
+
+/// Runs `f` with `hash` (first 16 hex digits of the container's BLAKE3 digest)
+/// active as the thread-local program identity for per-program policies such as
+/// [`lds_bounds_exempt`]. Restores the previous program and counters on exit or
+/// unwind.
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Guard {
+        prev_program: String,
+        prev_clamped: u32,
+        prev_mesh: bool,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PROGRAM.with(|p| *p.borrow_mut() = std::mem::take(&mut self.prev_program));
+            CLAMPED.set(self.prev_clamped);
+            CLAMPED_MESH.set(self.prev_mesh);
+        }
+    }
+    let normalized = hash.trim().to_ascii_lowercase();
+    let prev_program = PROGRAM.with(|p| std::mem::replace(&mut *p.borrow_mut(), normalized));
+    let _guard = Guard {
+        prev_program,
+        prev_clamped: CLAMPED.replace(0),
+        prev_mesh: CLAMPED_MESH.replace(false),
+    };
+    f()
+}
+
+/// Returns the thread-local program hash set by [`with_program`], or empty if unset.
+pub(crate) fn current_program() -> String {
+    PROGRAM.with(|p| p.borrow().clone())
+}
+
+/// Returns how many LDS accesses were clamped during the current [`with_program`] scope.
+pub fn lds_clamped() -> u32 {
+    CLAMPED.get()
+}
+
+/// Returns whether clamped LDS accesses in the current [`with_program`] scope were in a mesh shader.
+pub fn lds_clamped_mesh() -> bool {
+    CLAMPED_MESH.get()
+}
+
+/// Returns whether `hash` (16 lowercase hex chars) is in the built-in facial compute
+/// shader LDS-bounds exemption list.
+pub fn is_default_face_program(hash: &str) -> bool {
+    FACE_PROGRAMS.iter().any(|&p| p.eq_ignore_ascii_case(hash))
+}
+
+/// Pure-Rust BLAKE3-256 first-16-hex-char prefix (matches `blake3::hash(bytes).to_hex()[..16]`).
+pub fn blake3_hash16(input: &[u8]) -> String {
+    const IV: [u32; 8] = [
+        0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+        0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+    ];
+    const MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    const CHUNK_START: u32 = 1 << 0;
+    const CHUNK_END: u32 = 1 << 1;
+    const PARENT: u32 = 1 << 2;
+    const ROOT: u32 = 1 << 3;
+    const CHUNK_LEN: usize = 1024;
+    const BLOCK_LEN: usize = 64;
+
+    #[inline]
+    fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+        s[d] = (s[d] ^ s[a]).rotate_right(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(12);
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+        s[d] = (s[d] ^ s[a]).rotate_right(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(7);
+    }
+
+    fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+        let mut s = [
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            IV[0], IV[1], IV[2], IV[3], counter as u32, (counter >> 32) as u32, block_len, flags,
+        ];
+        let mut m = *block;
+        for r in 0..7 {
+            g(&mut s, 0, 4, 8, 12, m[0], m[1]);
+            g(&mut s, 1, 5, 9, 13, m[2], m[3]);
+            g(&mut s, 2, 6, 10, 14, m[4], m[5]);
+            g(&mut s, 3, 7, 11, 15, m[6], m[7]);
+            g(&mut s, 0, 5, 10, 15, m[8], m[9]);
+            g(&mut s, 1, 6, 11, 12, m[10], m[11]);
+            g(&mut s, 2, 7, 8, 13, m[12], m[13]);
+            g(&mut s, 3, 4, 9, 14, m[14], m[15]);
+            if r < 6 {
+                let mut next = [0u32; 16];
+                for i in 0..16 {
+                    next[i] = m[MSG_PERM[i]];
+                }
+                m = next;
+            }
+        }
+        for i in 0..8 {
+            s[i] ^= s[i + 8];
+            s[i + 8] ^= cv[i];
+        }
+        s
+    }
+
+    fn words_from_block(bytes: &[u8]) -> [u32; 16] {
+        let mut padded = [0u8; BLOCK_LEN];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        let mut w = [0u32; 16];
+        for (i, chunk) in padded.chunks_exact(4).enumerate() {
+            w[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        w
+    }
+
+    struct Output {
+        cv: [u32; 8],
+        block: [u32; 16],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    }
+    impl Output {
+        fn chaining_value(&self) -> [u32; 8] {
+            let out = compress(&self.cv, &self.block, self.counter, self.block_len, self.flags);
+            let mut cv = [0u32; 8];
+            cv.copy_from_slice(&out[..8]);
+            cv
+        }
+        fn root_first_8_bytes(&self) -> [u8; 8] {
+            let out = compress(
+                &self.cv,
+                &self.block,
+                0,
+                self.block_len,
+                self.flags | ROOT,
+            );
+            let mut bytes = [0u8; 8];
+            bytes[..4].copy_from_slice(&out[0].to_le_bytes());
+            bytes[4..8].copy_from_slice(&out[1].to_le_bytes());
+            bytes
+        }
+    }
+
+    fn chunk_output(chunk: &[u8], chunk_counter: u64) -> Output {
+        let mut cv = IV;
+        if chunk.is_empty() {
+            return Output {
+                cv,
+                block: [0u32; 16],
+                counter: chunk_counter,
+                block_len: 0,
+                flags: CHUNK_START | CHUNK_END,
+            };
+        }
+        let mut pos = 0usize;
+        let mut blocks_compressed = 0u32;
+        while chunk.len() - pos > BLOCK_LEN {
+            let block = words_from_block(&chunk[pos..pos + BLOCK_LEN]);
+            let flags = if blocks_compressed == 0 { CHUNK_START } else { 0 };
+            let out = compress(&cv, &block, chunk_counter, BLOCK_LEN as u32, flags);
+            cv.copy_from_slice(&out[..8]);
+            pos += BLOCK_LEN;
+            blocks_compressed += 1;
+        }
+        let rem = &chunk[pos..];
+        let mut flags = CHUNK_END;
+        if blocks_compressed == 0 {
+            flags |= CHUNK_START;
+        }
+        Output {
+            cv,
+            block: words_from_block(rem),
+            counter: chunk_counter,
+            block_len: rem.len() as u32,
+            flags,
+        }
+    }
+
+    fn parent_output(left: [u32; 8], right: [u32; 8]) -> Output {
+        let mut block = [0u32; 16];
+        block[..8].copy_from_slice(&left);
+        block[8..].copy_from_slice(&right);
+        Output {
+            cv: IV,
+            block,
+            counter: 0,
+            block_len: BLOCK_LEN as u32,
+            flags: PARENT,
+        }
+    }
+
+    let mut cv_stack: Vec<[u32; 8]> = Vec::new();
+    let total_chunks = if input.is_empty() { 1 } else { input.len().div_ceil(CHUNK_LEN) };
+    let mut chunk_idx = 0u64;
+    let last_output = loop {
+        let start = (chunk_idx as usize) * CHUNK_LEN;
+        let end = (start + CHUNK_LEN).min(input.len());
+        let out = chunk_output(&input[start..end], chunk_idx);
+        chunk_idx += 1;
+        if (chunk_idx as usize) == total_chunks {
+            break out;
+        }
+        let mut new_cv = out.chaining_value();
+        let mut total = chunk_idx;
+        while total & 1 == 0 {
+            let left = cv_stack.pop().unwrap();
+            new_cv = parent_output(left, new_cv).chaining_value();
+            total >>= 1;
+        }
+        cv_stack.push(new_cv);
+    };
+
+    let mut root = last_output;
+    while let Some(left) = cv_stack.pop() {
+        root = parent_output(left, root.chaining_value());
+    }
+
+    let mut hex = String::with_capacity(16);
+    for b in root.root_first_8_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+enum ExemptList {
+    All,
+    Set(std::collections::HashSet<String>),
+}
+
+fn parse_exempt_list(value: Option<&str>) -> ExemptList {
+    let Some(raw) = value else {
+        return ExemptList::Set(FACE_PROGRAMS.iter().map(|&s| s.to_owned()).collect());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return ExemptList::Set(std::collections::HashSet::new());
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return ExemptList::All;
+    }
+    let mut set = std::collections::HashSet::new();
+    for entry in trimmed.split(',') {
+        let token = entry.trim().to_ascii_lowercase();
+        if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            set.insert(token);
+        }
+    }
+    ExemptList::Set(set)
 }
 
 /// `VICTORY_LDS_BOUNDS` (default on; `=0` off): clamp LDS dword indices to the
@@ -24,6 +302,45 @@ fn lds_bounds_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LDS_MESH_FREE` (default on; `=0` off): mesh shaders on RDNA2 place
+/// vertex/primitive output storage past `ms.lds_bytes`, so clamping their LDS
+/// addresses zeroes meshlet outputs. Defaulting mesh shaders to unclamped fixes
+/// hollow meshlets while keeping strict bounds on compute shaders.
+pub fn lds_mesh_free() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower_lds_tests::TEST_LDS_MESH_FREE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_MESH_FREE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LDS_BOUNDS_EXEMPT` (default: 25 facial compute shaders; `all`: exempt all;
+/// `0` or empty: exempt none; comma-separated 16-hex BLAKE3 hashes: custom set).
+fn lds_bounds_exempt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower_lds_tests::TEST_LDS_BOUNDS_EXEMPT.get() {
+        return on;
+    }
+    static LIST: std::sync::OnceLock<ExemptList> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let val = std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok();
+        parse_exempt_list(val.as_deref())
+    });
+    match list {
+        ExemptList::All => true,
+        ExemptList::Set(set) => {
+            if set.is_empty() {
+                return false;
+            }
+            PROGRAM.with(|p| {
+                let prog = p.borrow();
+                !prog.is_empty() && set.contains(prog.as_str())
+            })
+        }
+    }
 }
 
 /// `VICTORY_LDS_FIRST_INIT` (default on; `=0` off): execute thread-0 constant
@@ -39,6 +356,68 @@ fn lds_first_init_on() -> bool {
 }
 
 impl<'a> Lower<'a> {
+    fn lane_bit_of(&mut self, at: usize, lane: V, lo: V, hi: V) -> V {
+        let (k31, k32, one, z) = (
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
+        let word = self.s.m.select(at, low, lo, hi);
+        let sh = self.s.m.bin(at, Bin::And, lane, k31);
+        let t = self.s.m.bin(at, Bin::LShr, word, sh);
+        let t = self.s.m.bin(at, Bin::And, t, one);
+        self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    /// Whether `src` is active under the current `EXEC` mask (`guard` for
+    /// straight-line narrowing, plus the host wave's live lanes for branch
+    /// structurization). On pixel quad ops with no guard, returns `None` so
+    /// WQM helper lanes remain readable (`waveActiveBallot` excludes helpers).
+    fn src_lane_active(
+        &mut self,
+        src: V,
+        guard: Option<V>,
+        mesh_quad: bool,
+        quad_lanes: Option<[u8; 4]>,
+    ) -> Option<V> {
+        let c = self.cur;
+        if self.s.pixel {
+            let g = guard?;
+            let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+            let active_i32 = self.s.m.select(c, g, one, zero);
+            let picked = match quad_lanes {
+                Some(lanes) => self.quad_read(active_i32, lanes),
+                None => self.quad_pick(active_i32, src),
+            };
+            return Some(self.s.m.cmp(c, pred::NE, picked, zero));
+        }
+        let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (
+            self.s.m.extract(c, ballot, 0),
+            self.s.m.extract(c, ballot, 1),
+        );
+        let ballot_lane = if mesh_quad {
+            let host_lane = self
+                .s
+                .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
+            let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+            let q = self.s.m.bin(c, Bin::And, src, three);
+            self.s.m.bin(c, Bin::Or, base, q)
+        } else {
+            src
+        };
+        Some(self.lane_bit_of(c, ballot_lane, lo, hi))
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     pub(super) fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -101,54 +480,76 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
-                self.quad_pick(x, src)
-            } else if self.helpers_read(quad) {
-                let lanes = if offset & 0x8000 != 0 {
+            let quad_lanes = self.helpers_read(quad).then(|| {
+                if offset & 0x8000 != 0 {
                     [0, 1, 2, 3].map(|i| (offset >> (2 * i) & 3) as u8)
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
-                };
+                }
+            });
+            let src_ok = self.src_lane_active(src, guard, mesh_quad, quad_lanes);
+            let mut r = if mesh_quad {
+                self.quad_pick(x, src)
+            } else if let Some(lanes) = quad_lanes {
                 self.quad_read(x, lanes)
             } else {
-                self.read_lane(x, src)
+                // WaveReadLaneAt requires an active source lane on NVIDIA even when
+                // its result is masked off afterwards.
+                let safe_src = match src_ok {
+                    Some(ok) => self.s.m.select(c, ok, src, lane),
+                    None => src,
+                };
+                self.read_lane(x, safe_src)
             };
+            if let Some(ok) = src_ok {
+                let zero = k(self, 0);
+                r = self.s.m.select(c, ok, r, zero);
+            }
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
         if name == "ds_bpermute_b32" {
-            // Backward permute: no LDS is touched. Each lane takes the data
-            // register of the lane its address names, (address + offset) / 4
-            // within the wave; a source lane outside EXEC gives 0. (
-            // the title's checkerboard shadow-mask generators read their
-            // neighbours' samples with it; without them every shadowed light
-            // was multiplied by an empty mask.)
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
+            // RDNA2 ISA section 10.4.4: backward permute gathers within the caller's
+            // 32-lane half (`local = ((addr + offset) >> 2) & 31`), so wave64 programs
+            // running on two 32-lane host waves stay inside their own host wave. An
+            // inactive source lane yields 0 instead of undefined host register data.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
             let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
-            let x = match guard {
-                Some(g) => {
-                    let z = self.s.m.i32(0);
-                    self.s.m.select(c, g, x, z)
-                }
-                None => x,
+            let mask = self.s.m.i32(31);
+            let local = self.s.m.bin(c, Bin::And, src, mask);
+            let lane = self.lane_index();
+            let zero = self.s.m.i32(0);
+            let live = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![self.s.t.i32; 4]);
+            let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[live]);
+            self.s.flags |= flags::WAVE_OPS;
+            let low = self.s.m.extract(c, ballot, 0);
+            let (source, active) = if self.s.wave_size == Some(64) {
+                let half_bit = self.s.m.i32(32);
+                let half = self.s.m.bin(c, Bin::And, lane, half_bit);
+                let upper = self.s.m.cmp(c, pred::NE, half, zero);
+                let high = self.s.m.extract(c, ballot, 1);
+                (
+                    self.s.m.bin(c, Bin::Or, local, half),
+                    self.s.m.select(c, upper, high, low),
+                )
+            } else {
+                (local, low)
             };
-            let r = self.read_lane(x, src);
+            let one = self.s.m.i32(1);
+            let bit = self.s.m.bin(c, Bin::Shl, one, local);
+            let selected = self.s.m.bin(c, Bin::And, active, bit);
+            let active = self.s.m.cmp(c, pred::NE, selected, zero);
+            // WaveReadLaneAt requires an active source even when its result is discarded.
+            let safe_source = self.s.m.select(c, active, source, lane);
+            let value = self.read_lane(x, safe_source);
+            let r = self.s.m.select(c, active, value, zero);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -157,7 +558,13 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        let limit = if lds_bounds_on() && self.s.title_lds_dwords > 0 {
+        let limit = if lds_bounds_on()
+            && !lds_bounds_exempt()
+            && !(self.s.mesh.is_some() && lds_mesh_free())
+            && self.s.title_lds_dwords > 0
+        {
+            CLAMPED.set(CLAMPED.get() + 1);
+            CLAMPED_MESH.set(self.s.mesh.is_some());
             self.s.title_lds_dwords
         } else {
             0

@@ -1318,10 +1318,15 @@ fn main() {
         containers.retain(|c| wanted.contains(&c.sha256));
         println!("Filtered to {} containers matching {} hashes from {} and explicit pipeline dependencies", containers.len(), wanted.len(), fpath.display());
     }
+    let lds_mesh_free = emit::lds_mesh_free();
+    let face_lds_exempt_matched = containers
+        .iter()
+        .filter(|c| emit::is_default_face_program(&emit::blake3_hash16(&c.bytes)))
+        .count();
     let scan_secs = t0.elapsed().as_secs_f64();
     println!(
-        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, rect_gs={}, shader_opt={} [wide={}, hoist={}], validate={})...",
-        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate
+        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, rect_gs={}, shader_opt={} [wide={}, hoist={}], lds_mesh_free={}, face_lds_exempt={}/25, validate={})...",
+        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, rect_gs, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, face_lds_exempt_matched, validate
     );
 
     let t1 = Instant::now();
@@ -1727,7 +1732,7 @@ fn main() {
         if records.is_empty() { " (not written; no valid records)" } else { "" });
     let _ = writeln!(&mut report, "Pack size         : {:.2} MiB ({} bytes)", pack_bytes as f64 / (1024.0 * 1024.0), pack_bytes);
     let _ = writeln!(&mut report, "Raw DXIL total    : {:.2} MiB", total_dxil_bytes as f64 / (1024.0 * 1024.0));
-    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, rect_gs={}, shader_opt={} (wide={}, hoist={}), validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, rect_gs, active_shader_opt, opt_wide, opt_hoist, validate);
+    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, rect_gs={}, shader_opt={} (wide={}, hoist={}), lds_mesh_free={}, face_lds_exempt={}/25, validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, rect_gs, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, face_lds_exempt_matched, validate);
     let _ = writeln!(&mut report, "Timing            : scan={:.2}s, translate={:.2}s ({} threads)", scan_secs, translate_secs, jobs);
     let _ = writeln!(&mut report, "Unique containers : {}", total_n);
     let _ = writeln!(&mut report, "Translated OK     : {} ({:.2}%)", standalone_count, (standalone_count as f64 * 100.0) / total_n.max(1) as f64);

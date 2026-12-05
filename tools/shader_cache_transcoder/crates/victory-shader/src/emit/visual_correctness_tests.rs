@@ -8,8 +8,13 @@
 use super::bitcode::{Attr, Term};
 use super::container::SigElement;
 use super::host::{Draw, Host, Stride, View};
-use super::lower::lower_lds_tests::{TEST_LDS_BOUNDS, TEST_LDS_FIRST_INIT};
-use super::lower::{TEST_HDR_CLAMP, TEST_VMEM_ALIGN4};
+use super::lower::lower_lds_tests::{
+    TEST_LDS_BOUNDS, TEST_LDS_BOUNDS_EXEMPT, TEST_LDS_FIRST_INIT, TEST_LDS_MESH_FREE,
+};
+use super::lower::{
+    TEST_HDR_CLAMP, TEST_VMEM_ALIGN4, blake3_hash16, lds_clamped, lds_clamped_mesh, lds_mesh_free,
+    with_program,
+};
 use super::shader::Shader;
 use super::valu_tests::ONE_AT_A_TIME;
 use super::waterfall_tests::run;
@@ -502,5 +507,281 @@ fn lds_first_thread_init_runs_when_thread_zero_masked_off_on_gpu() {
     }
     for (label, got) in raw_res {
         assert_eq!(got[0], 0xBAAD_F00D, "{label}: with first-init off, masked lane 0 leaves stale LDS value");
+    }
+}
+
+/// Pure-Rust BLAKE3-256 first-16-hex-char prefix matches official BLAKE3 test vectors
+/// across empty, sub-block, single-chunk, 2-chunk, and 3-chunk unbalanced inputs.
+#[test]
+fn blake3_hash16_matches_official_vectors() {
+    assert_eq!(blake3_hash16(b""), "af1349b9f5f9a1a6");
+    assert_eq!(blake3_hash16(b"abc"), "6437b3ac38465133");
+    let seq = |len: usize| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() };
+    assert_eq!(blake3_hash16(&seq(1)), "2d3adedff11b61f1");
+    assert_eq!(blake3_hash16(&seq(1024)), "42214739f095a406");
+    assert_eq!(blake3_hash16(&seq(1025)), "d00278ae47eb27b3");
+    assert_eq!(blake3_hash16(&seq(2048)), "e776b6028c7cd22a");
+    assert_eq!(blake3_hash16(&seq(3072)), "b98cb0ff3623be03");
+}
+
+/// Facial compute shaders (via `with_program` BLAKE3 hash) and mesh shaders
+/// (`lds_mesh_free` default on) are exempt from LDS bounds clamping, while
+/// non-exempt compute shaders retain strict clamping.
+#[test]
+fn lds_bounds_exempts_face_programs_and_mesh_shaders_by_default() {
+    let cs_words = [
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64
+        0xFA00_0040,
+        0xD746_0001, // v_lshl_add_u32 v1, v0, 2, 0
+        0x0201_0500,
+        0xD8D8_0000, // ds_read_b32 v2, v1
+        0x0200_0001,
+        0xE070_0000, // buffer_store_dword v2 -> UAV[0]
+        0x8005_0200,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    TEST_LDS_BOUNDS.set(Some(true));
+    TEST_LDS_BOUNDS_EXEMPT.set(None);
+    TEST_LDS_MESH_FREE.set(None);
+
+    // 1. Default built-in face compute shader hash skips LDS bounds clamping.
+    let face_clamped = with_program("38a65783327c30b6", || {
+        let _ = build_cs(&cs_words, [1, 1, 1], 1, false).expect("face cs translates");
+        lds_clamped()
+    });
+    assert_eq!(face_clamped, 0, "face compute shader must be exempt from LDS clamping");
+
+    // 2. Non-exempt compute shader keeps LDS bounds clamping.
+    let other_clamped = with_program("1111111111111111", || {
+        let _ = build_cs(&cs_words, [1, 1, 1], 1, false).expect("other cs translates");
+        lds_clamped()
+    });
+    assert!(other_clamped > 0, "non-exempt compute shader must keep LDS clamping");
+
+    // 3. Nested with_program & panic unwind restore outer program identity.
+    with_program("38a65783327c30b6", || {
+        let caught = std::panic::catch_unwind(|| {
+            with_program("2222222222222222", || -> () {
+                panic!("simulated failure");
+            })
+        });
+        assert!(caught.is_err());
+        let _ = build_cs(&cs_words, [1, 1, 1], 1, false).expect("outer face cs translates");
+        assert_eq!(lds_clamped(), 0, "outer face exemption must survive inner panic");
+    });
+
+    // 4. Mesh shaders default to unclamped (`lds_mesh_free() == true`), and clamp when disabled.
+    assert!(lds_mesh_free(), "VICTORY_LDS_MESH_FREE must default to true");
+    let ms_words: [u32; 5] = [
+        0xD746_0001, // v_lshl_add_u32 v1, v0, 2, 0
+        0x0201_0500,
+        0xD8D8_0000, // ds_read_b32 v2, v1
+        0x0200_0001,
+        0xBF81_0000, // s_endpgm
+    ];
+    let build_ms = || {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 32,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                threads: 32,
+                lds_bytes: 512,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                outputs: Vec::new(),
+                clip_cntl: 0,
+            }),
+            code: ms_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ms ir");
+        let st = structure::structure(&p).expect("ms structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("ms res");
+        let io = io::raise(&p, &native).expect("ms io");
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("ms lower")
+    };
+    let (free_clamped, free_is_mesh) = with_program("1111111111111111", || {
+        let _ = build_ms();
+        (lds_clamped(), lds_clamped_mesh())
+    });
+    assert_eq!(free_clamped, 0, "mesh shader must skip LDS bounds clamping by default");
+    assert!(!free_is_mesh);
+
+    TEST_LDS_MESH_FREE.set(Some(false));
+    let (clamped_cnt, clamped_is_mesh) = with_program("1111111111111111", || {
+        let _ = build_ms();
+        (lds_clamped(), lds_clamped_mesh())
+    });
+    assert!(clamped_cnt > 0 && clamped_is_mesh, "disabling lds_mesh_free must clamp mesh LDS");
+
+    TEST_LDS_BOUNDS.set(None);
+    TEST_LDS_MESH_FREE.set(None);
+}
+
+/// `ds_bpermute_b32` runs cleanly on Wave64 shaders targeting a Wave32 host
+/// (within each 32-lane half per RDNA2 ISA 10.4.4) and yields 0 for inactive
+/// source lanes instead of NVIDIA undefined WaveReadLaneAt garbage.
+#[test]
+fn ds_bpermute_zeros_inactive_lanes_in_wave64_on_wave32_host_on_gpu() {
+    let words: [u32; 16] = [
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64
+        0xFA00_0040,
+        // v1 = v0 + 100 (per-lane payload)
+        0x4A02_00FF, // v_add_nc_u32 v1, 100, v0
+        100,
+        // v2 = (v0 ^ 1) << 2 (byte address of neighbor lane within half)
+        0x3A04_0081, // v_xor_b32 v2, 1, v0
+        0x3404_0482, // v_lshlrev_b32 v2, 2, v2
+        // v4 = v0 & 31 (lane within 32-lane half)
+        0x3608_009F, // v_and_b32 v4, 31, v0
+        // Mask off lane 1 of each 32-lane half (lanes 1 and 33 become INACTIVE).
+        0x7DAA_0881, // v_cmpx_ne_u32 exec, 1, v4
+        // ds_bpermute_b32 v3, v2, v1 (opcode 0xB3 => 0xD800_0000 | (0xB3 << 18) = 0xDACC_0000)
+        0xDACC_0000, // ds_bpermute_b32 v3, v2, v1
+        0x0300_0102,
+        // Store v3 to UAV[v0 * 4]
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        0xE070_1000, // buffer_store_dword v3, v5, s[20:23], 0 offen
+        0x8005_0305,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let prev_wave = lower::host_max_wave();
+    lower::set_host_max_wave(32);
+    let param = |root, user_data| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 16,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    let st = structure::structure(&p).expect("st");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+    let io = io::raise(&p, &native).expect("io");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("wave64 ds_bpermute cs translates on wave32 host");
+    lower::set_host_max_wave(prev_wave);
+    validate_dxil(&lowered.dxil);
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        direct_heap: Default::default(),
+        table_access: Default::default(),
+        tlas_bindings: Vec::new(),
+        hw_rt_ray_query: false,
+    };
+    let views = [
+        View::Buffer { data: &[0u32], stride: Stride::Raw },
+        View::Buffer { data: &[0u32], stride: Stride::Raw },
+        View::RawUav(64),
+    ];
+    let results = run(&shader, &views);
+    assert!(!results.is_empty(), "neither hardware nor WARP ran");
+    for (label, got) in results {
+        assert_eq!(got[0], 0, "{label}: lane 0 reading inactive lane 1 must yield 0");
+        assert_eq!(got[2], 103, "{label}: lane 2 reading active lane 3 must yield 103");
+        assert_eq!(got[3], 102, "{label}: lane 3 reading active lane 2 must yield 102");
+        assert_eq!(got[32], 0, "{label}: upper-half lane 32 reading inactive lane 33 must yield 0");
+        assert_eq!(got[34], 135, "{label}: upper-half lane 34 reading active lane 35 must yield 135");
+        assert_eq!(got[35], 134, "{label}: upper-half lane 35 reading active lane 34 must yield 134");
+    }
+}
+
+/// `ds_swizzle_b32` yields 0 when reading from an inactive source lane instead
+/// of returning NVIDIA undefined WaveReadLaneAt data.
+#[test]
+fn ds_swizzle_zeros_inactive_source_lanes_on_gpu() {
+    let words = [
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64
+        0xFA00_0040,
+        // v1 = v0 + 500
+        0x4A02_00FF, // v_add_nc_u32 v1, 500, v0
+        500,
+        // Mask off lane 1 (lanes 0, 2, 3 remain active; lane 1 is inactive).
+        0x7DAA_0081, // v_cmpx_ne_u32 exec, 1, v0
+        // ds_swizzle_b32 v3, v1 offset:0x041F (and=31, or=0, xor=1 -> neighbor lane ^ 1)
+        0xD8D4_041F,
+        0x0300_0001,
+        // Store v3 to UAV[v0 * 4]
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        0xE070_1000, // buffer_store_dword v3, v5, s[20:23], 0 offen
+        0x8005_0305,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let shader = build_cs(&words, [32, 1, 1], 0, false).expect("ds_swizzle cs translates");
+    let views = [
+        View::Buffer { data: &[0u32], stride: Stride::Raw },
+        View::Buffer { data: &[0u32], stride: Stride::Raw },
+        View::RawUav(32),
+    ];
+    let results = run(&shader, &views);
+    assert!(!results.is_empty(), "neither hardware nor WARP ran");
+    for (label, got) in results {
+        assert_eq!(got[0], 0, "{label}: lane 0 swizzling inactive lane 1 must yield 0 (got={:?})", &got[..8]);
+        assert_eq!(got[2], 503, "{label}: lane 2 swizzling active lane 3 must yield 503 (got={:?})", &got[..8]);
+        assert_eq!(got[3], 502, "{label}: lane 3 swizzling active lane 2 must yield 502 (got={:?})", &got[..8]);
     }
 }

@@ -766,6 +766,11 @@ pub(super) const CHOSEN: Why = "a descriptor chosen by control flow";
 
 #[path = "lower_lds.rs"]
 mod lower_lds;
+pub(crate) use lower_lds::current_program;
+pub use lower_lds::{
+    blake3_hash16, is_default_face_program, lds_clamped, lds_clamped_mesh, lds_mesh_free,
+    with_program,
+};
 #[cfg(test)]
 pub(crate) use lower_lds::lower_lds_tests;
 #[path = "lower_integer.rs"]
@@ -1337,7 +1342,6 @@ impl<'a> Lower<'a> {
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || has_live_wide;
