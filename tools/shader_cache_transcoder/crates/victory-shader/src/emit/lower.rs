@@ -183,6 +183,8 @@ pub(crate) struct Lowered {
     pub direct_heap: super::DirectHeapUsage,
     /// Exact surviving per-table non-sampler resource access-kind bitmask by root slot.
     pub table_access: BTreeMap<u8, u8>,
+    /// Conservative raw UAV DWORD offsets modulo 32 bytes, by root table slot.
+    pub raw_uav_tail_masks: BTreeMap<u8, u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -547,6 +549,8 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Tables with raw UAV byte, halfword, or format-emulated accesses.
+    raw_uav_tail_excluded: HashSet<u8>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1609,6 +1613,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            raw_uav_tail_excluded: HashSet::new(),
             strides: HashMap::new(),
             view_addresses: HashMap::new(),
             edges: HashMap::new(),
@@ -2710,7 +2715,8 @@ impl<'a> Lower<'a> {
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
-        let (dxil, direct_heap, table_access) = self.s.finish_with_usage();
+        let (dxil, direct_heap, table_access, mut raw_uav_tail_masks) = self.s.finish_with_usage();
+        raw_uav_tail_masks.retain(|slot, _| !self.raw_uav_tail_excluded.contains(slot));
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2723,6 +2729,7 @@ impl<'a> Lower<'a> {
             half_views,
             direct_heap,
             table_access,
+            raw_uav_tail_masks,
             #[cfg(test)]
             nonuniform_handles,
             #[cfg(test)]
@@ -12298,6 +12305,12 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+        if uav && (narrow.is_some() || format.is_some()) {
+            // The DXIL accesses whole words to emulate these operations.
+            // Their guest-visible footprint can include a short tail.
+            let origins = self.classify_source_table_access(src, false, (11 | 0x1000, 0));
+            self.raw_uav_tail_excluded.extend(origins.into_iter().map(|(slot, _)| slot));
+        }
         let mut u = if uav { 0x1000 } else { 0 };
         if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
             u |= 0x4000;

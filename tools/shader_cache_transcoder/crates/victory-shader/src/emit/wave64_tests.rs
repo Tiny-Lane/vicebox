@@ -156,6 +156,7 @@ fn lowered_counted(
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     })
 }
 
@@ -349,6 +350,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1537,6 +1539,7 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));

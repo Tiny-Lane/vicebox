@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod opt;
+mod raw_tail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -344,6 +345,19 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Resource kind and component properties of a DXIL annotated handle.
+    fn handle_annotation(&self, h: V) -> Option<(i64, i64)> {
+        let V::Inst(a) = h else { return None };
+        let Op::Call(f, args) = &self.insts[a as usize].op else { return None };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *args.get(2)? else { return None };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else { return None };
+        let [kind, components] = fields.as_slice() else { return None };
+        Some((self.int_value(V::Const(*kind))?, self.int_value(V::Const(*components))?))
     }
 
     /// `x` where `v` is the integer negation `0 - x` of a value `x` that is no constant.

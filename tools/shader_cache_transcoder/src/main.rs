@@ -68,6 +68,7 @@ const TARGET_FLAG_BVH_EMPTY_BRANCH: u32 = 1 << 3;
 const TARGET_FLAG_PRECISE_DIRECT_HEAP: u32 = 1 << 4;
 const TARGET_FLAG_RESOURCE_KIND_CLASS: u32 = 1 << 5;
 const TARGET_FLAG_HW_RT_RAYQUERY: u32 = 1 << 6;
+const TARGET_FLAG_RAW_TAIL_PROOF: u32 = 1 << 7;
 
 const TABLE_ACCESS_KIND_MASK: u8 = TABLE_ACCESS_CBV
     | TABLE_ACCESS_BUFFER_SRV
@@ -724,16 +725,30 @@ fn encode_pcsh_record_with_spans(
         buf.extend_from_slice(&v.byte_offset.to_le_bytes());
     }
 
+    let write_table_spans = |out: &mut Vec<u8>| {
+        let classified_uav = TABLE_ACCESS_CLASSIFIED | TABLE_ACCESS_BUFFER_UAV;
+        for (&slot, &(span, has_cbv, access_flags)) in table_spans {
+            let tail_mask = if target_flags & TARGET_FLAG_RAW_TAIL_PROOF != 0
+                && raw_views_base != 0
+                && shader.stage == HwStage::Cs
+                && span != 0
+                && access_flags & (classified_uav | TABLE_ACCESS_DYNAMIC_SPAN) == classified_uav
+            {
+                shader.raw_uav_tail_masks.get(&slot).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            out.extend_from_slice(&[slot, u8::from(has_cbv), access_flags, tail_mask]);
+            out.extend_from_slice(&span.to_le_bytes());
+        }
+    };
     buf.extend_from_slice(&shader.dxil);
     if has_tlas_bindings {
         buf.extend_from_slice(&(table_spans.len() as u32).to_le_bytes());
         buf.extend_from_slice(&(half_views.len() as u32).to_le_bytes());
         buf.extend_from_slice(&(tlas_bindings.len() as u32).to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
-        for (&slot, &(span, has_cbv, access_flags)) in table_spans {
-            buf.extend_from_slice(&[slot, u8::from(has_cbv), access_flags, 0]);
-            buf.extend_from_slice(&span.to_le_bytes());
-        }
+        write_table_spans(&mut buf);
         for (slot, dword_offset) in half_views {
             buf.extend_from_slice(&[slot, 0, 0, 0]);
             buf.extend_from_slice(&dword_offset.to_le_bytes());
@@ -745,19 +760,13 @@ fn encode_pcsh_record_with_spans(
     } else if has_half_views {
         buf.extend_from_slice(&(table_spans.len() as u32).to_le_bytes());
         buf.extend_from_slice(&(half_views.len() as u32).to_le_bytes());
-        for (&slot, &(span, has_cbv, access_flags)) in table_spans {
-            buf.extend_from_slice(&[slot, u8::from(has_cbv), access_flags, 0]);
-            buf.extend_from_slice(&span.to_le_bytes());
-        }
+        write_table_spans(&mut buf);
         for (slot, dword_offset) in half_views {
             buf.extend_from_slice(&[slot, 0, 0, 0]);
             buf.extend_from_slice(&dword_offset.to_le_bytes());
         }
     } else {
-        for (&slot, &(span, has_cbv, access_flags)) in table_spans {
-            buf.extend_from_slice(&[slot, u8::from(has_cbv), access_flags, 0]);
-            buf.extend_from_slice(&span.to_le_bytes());
-        }
+        write_table_spans(&mut buf);
     }
     (feature_mask, buf)
 }
@@ -1273,6 +1282,7 @@ fn main() {
     if half_views { target_flags |= TARGET_FLAG_HALF_VIEWS; }
     if bvh_empty_branch { target_flags |= TARGET_FLAG_BVH_EMPTY_BRANCH; }
     if hw_rt { target_flags |= TARGET_FLAG_HW_RT_RAYQUERY; }
+    if raw_views_base != 0 { target_flags |= TARGET_FLAG_RAW_TAIL_PROOF; }
 
     let validator_dll = if validate {
         let p = Validator::default_path();
@@ -1914,6 +1924,7 @@ mod tests {
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
+        raw_uav_tail_masks: Default::default(),
         }
     }
 
@@ -2556,6 +2567,42 @@ mod tests {
             let mask = compute_feature_mask(&shader);
             assert_ne!(mask & FEAT_SLOT_MEMORY, 0);
             assert_eq!(mask & FEAT_SLOT_MEMORY_READ_ONLY != 0, !writeback);
+        }
+    }
+
+    #[test]
+    fn pcsh_bounded_table_raw_tail_proof_covers_dword_atomics_and_excludes_narrow_stores() {
+        let mut body = vec![s_mov_b32(4, 0), s_mov_b32(5, 0x80)];
+        body.extend(s_load_dwordx4(8, 4, 0));
+        body.push(v_mov_b32(1, 0x81));
+        body.extend(buffer_atomic_add(1, 8, 0));
+        body.extend(buffer_atomic_add(1, 8, 4));
+        for (narrow, expected) in [(false, 0b11), (true, 0)] {
+            let mut words = body.clone();
+            if narrow {
+                // buffer_store_short v1, s[8:11], offset:16
+                words.extend([0x38 << 26 | 0x1A << 18 | 16, 0x8002_0100]);
+            }
+            words.push(S_ENDPGM);
+            let (program, shader) = translate_synthetic_cs(
+                &words,
+                vec![root_param(RootType::Table, 0, 1, 0)],
+                vec![used_table(ResourceType::Uav, 0, 4, 0, 0)],
+                1,
+            );
+            assert_eq!(shader.raw_uav_tail_masks.get(&0).copied().unwrap_or(0), expected);
+            let spans = compute_table_spans_for_program(&shader, &program);
+            for enabled in [false, true] {
+                let mut flags = (32u32 << 8) | TARGET_FLAG_RESOURCE_KIND_CLASS;
+                if enabled {
+                    flags |= TARGET_FLAG_RAW_TAIL_PROOF;
+                }
+                let (_, bytes) = encode_pcsh_record_with_spans(
+                    [0; 32], [0; 16], flags, 499_999, 500_000, &shader, &spans,
+                );
+                let trailer = &bytes[bytes.len() - 8..];
+                assert_eq!(trailer[3], if enabled { expected } else { 0 });
+            }
         }
     }
 

@@ -187,6 +187,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1986,6 +1987,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2204,6 +2206,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2693,6 +2696,7 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         tlas_bindings: l.tlas_bindings,
         hw_rt_ray_query: l.hw_rt_ray_query,
         slot_memory_read_only: l.slot_memory_read_only,
+        raw_uav_tail_masks: l.raw_uav_tail_masks,
     };
     let bits: [u32; 8] =
         [0x3C00_0001, 0x7E00_BC00, 0xFFFF_8000, 0xABCD_1234, 0x0002_0000, 0x7BFF_FBFF, 0xDEAD_BEEF, 0xCAFE_BABE];

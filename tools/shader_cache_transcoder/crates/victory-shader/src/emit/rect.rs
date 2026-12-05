@@ -422,6 +422,7 @@ mod tests {
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
+        raw_uav_tail_masks: Default::default(),
         };
         (
             host(crate::native::HwStage::Vs, vs),

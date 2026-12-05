@@ -540,6 +540,9 @@ pub struct HostShader {
     /// Compute lowering proved no stores or atomics to title memory through
     /// the page directory. Internal fault reporting can still write u253.
     pub slot_memory_read_only: bool,
+    /// Possible DWORD offsets of raw UAV accesses modulo 32 bytes, by table.
+    /// Absent without a useful proof covering all raw UAV uses of the table.
+    pub raw_uav_tail_masks: std::collections::BTreeMap<u8, u8>,
 }
 
 impl HostShader {
@@ -1648,6 +1651,7 @@ fn emit_program_plain(
         tlas_bindings: l.tlas_bindings,
         hw_rt_ray_query: l.hw_rt_ray_query,
         slot_memory_read_only: l.slot_memory_read_only,
+        raw_uav_tail_masks: l.raw_uav_tail_masks,
     };
     Ok((shader, wave_size))
 }
@@ -2510,6 +2514,7 @@ mod tests {
             tlas_bindings: Vec::new(),
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
+            raw_uav_tail_masks: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2528,6 +2533,7 @@ mod tests {
             tlas_bindings: Vec::new(),
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
+            raw_uav_tail_masks: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3159,6 +3165,7 @@ mod tests {
             tlas_bindings: l.tlas_bindings,
             hw_rt_ray_query: l.hw_rt_ray_query,
             slot_memory_read_only: l.slot_memory_read_only,
+            raw_uav_tail_masks: l.raw_uav_tail_masks,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3318,6 +3325,7 @@ mod tests {
             tlas_bindings: l.tlas_bindings,
             hw_rt_ray_query: l.hw_rt_ray_query,
             slot_memory_read_only: l.slot_memory_read_only,
+            raw_uav_tail_masks: l.raw_uav_tail_masks,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3888,6 +3896,7 @@ mod barycentric_tests {
             tlas_bindings: Vec::new(),
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
+            raw_uav_tail_masks: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

@@ -67,6 +67,12 @@ Optional offline generation flags:
   When `-ViewHeapLimit` is omitted, it defaults to `N - 1` (e.g. `500000` with
   `view_heap_limit=499999` for a 1,000,000-slot NVIDIA Tier 2 heap, or `2097152`
   with `view_heap_limit=2097151` for a 4,194,304-slot AMD Tier 3 heap).
+  Split-heap packs also enable target bit 7. Byte 3 of a bounded Compute table
+  span can carry the possible DWORD offsets of its raw UAV operations modulo
+  32 bytes. The proof uses optimized DXIL, includes every touched component
+  and is absent for unknown or narrow accesses and size queries. A matching
+  runtime can use the original native buffer for a raw twin whose partial
+  last DWORD is unreachable.
 - `-NoAutoLinkMeshDepth` (`--no-auto-link-mesh-depth`): disables automatic
   depth-only (`pixel_sha = 0`) linked entries for >32 KiB mesh shaders (enabled
   by default whenever `--validate` is active).

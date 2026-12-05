@@ -1919,28 +1919,7 @@ impl Module {
         let double = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Double;
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
-        let annotation = |h: V| -> Option<(i64, i64)> {
-            let V::Inst(a) = h else { return None };
-            let Op::Call(f, args) = &self.insts[a as usize].op else {
-                return None;
-            };
-            if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
-                return None;
-            }
-            let V::Const(props) = *args.get(2)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-                return None;
-            };
-            match (
-                &self.consts[fields[0] as usize].1,
-                &self.consts[fields[1] as usize].1,
-            ) {
-                (Const::Int(kind), Const::Int(components)) => Some((*kind, *components)),
-                _ => None,
-            }
-        };
+        let annotation = |h: V| self.handle_annotation(h);
         for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 if let Some(&bits) = self.heap_origins.get(&i) {

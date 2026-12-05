@@ -815,7 +815,12 @@ impl Shader {
     /// per-table resource access flags.
     pub fn finish_with_usage(
         mut self,
-    ) -> (Vec<u8>, super::DirectHeapUsage, std::collections::BTreeMap<u8, u8>) {
+    ) -> (
+        Vec<u8>,
+        super::DirectHeapUsage,
+        std::collections::BTreeMap<u8, u8>,
+        std::collections::BTreeMap<u8, u8>,
+    ) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -882,6 +887,11 @@ impl Shader {
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        let raw_uav_tail_masks = if compute && !direct_heap.resource_heap_buffer_uav {
+            self.m.raw_uav_tail_masks()
+        } else {
+            Default::default()
+        };
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
@@ -1297,7 +1307,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        (container::build(&parts), direct_heap, table_access)
+        (container::build(&parts), direct_heap, table_access, raw_uav_tail_masks)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

@@ -133,6 +133,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         tlas_bindings: result.tlas_bindings,
         hw_rt_ray_query: result.hw_rt_ray_query,
         slot_memory_read_only: result.slot_memory_read_only,
+        raw_uav_tail_masks: result.raw_uav_tail_masks,
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {
@@ -329,7 +330,7 @@ fn check_wave32_lane_reads(warp: bool, broadcast: bool) {
         ],
     );
     s.m.terminate(b, Term::Ret);
-    let (mut dxil, direct_heap, table_access) = s.finish_with_usage();
+    let (mut dxil, direct_heap, table_access, _) = s.finish_with_usage();
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut dxil)
             .expect("native wave probe DXIL validation");
@@ -350,6 +351,7 @@ fn check_wave32_lane_reads(warp: bool, broadcast: bool) {
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
+        raw_uav_tail_masks: Default::default(),
     };
     let (root, pso) = host
         .compute_pipeline(&shader)

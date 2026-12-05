@@ -91,6 +91,7 @@ fn passthrough_vs() -> HostShader {
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
+        raw_uav_tail_masks: Default::default(),
     }
 }
 
@@ -174,6 +175,7 @@ fn build_cs(
         tlas_bindings: lowered.tlas_bindings,
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
+        raw_uav_tail_masks: lowered.raw_uav_tail_masks,
     })
 }
 
@@ -755,6 +757,7 @@ fn ds_bpermute_zeros_inactive_lanes_in_wave64_on_wave32_host_on_gpu() {
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
+        raw_uav_tail_masks: Default::default(),
     };
     let views = [
         View::Buffer { data: &[0u32], stride: Stride::Raw },

@@ -589,6 +589,7 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
         tlas_bindings: Vec::new(),
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
+        raw_uav_tail_masks: Default::default(),
     })
 }
 
