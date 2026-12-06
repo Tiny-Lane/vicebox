@@ -12,6 +12,7 @@ void __cdecl InstallTitleXMemAndRuntimeHooks(
 {
     vicebox_hooks::InstallTitleXMemProbes(mainExe, host);
     vicebox_hooks::InstallTitleFpsUnlockHook(mainExe, host);
+    vicebox_hooks::InstallTitlePackClwbTrace(mainExe, host);
 }
 
 const BoxPcXsTitleHooksV1 g_viceboxTitleHooks = {
