@@ -12,7 +12,7 @@ void __cdecl InstallTitleXMemAndRuntimeHooks(
 {
     vicebox_hooks::InstallTitleXMemProbes(mainExe, host);
     vicebox_hooks::InstallTitleFpsUnlockHook(mainExe, host);
-    vicebox_hooks::InstallTitlePackClwbTrace(mainExe, host);
+    vicebox_hooks::InstallTitlePackClwbHooks(mainExe, host);
 }
 
 const BoxPcXsTitleHooksV1 g_viceboxTitleHooks = {
@@ -24,6 +24,7 @@ const BoxPcXsTitleHooksV1 g_viceboxTitleHooks = {
     vicebox_hooks::GetTitleFfxHooksV1(),
     &vicebox_hooks::QueryTitleStreamingPageGlobals,
     &vicebox_hooks::ReserveTitleDisplayMemory,
+    &vicebox_hooks::TakeTitlePackClwbWriteback,
 };
 
 } // namespace

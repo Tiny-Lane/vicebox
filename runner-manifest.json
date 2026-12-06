@@ -48,7 +48,8 @@
     ],
     "default_env": {
       "PC_COMPAT_XCRDAPI_BCPACK_DECODE": "1",
-      "PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK": "1"
+      "PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK": "1",
+      "PC_COMPAT_VICEBOX_PACK_CLWB_UPLOAD": "1"
     }
   },
   "passive": {

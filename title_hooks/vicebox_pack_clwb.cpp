@@ -1,6 +1,7 @@
 #include "vicebox_hooks.h"
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -32,6 +33,18 @@ HANDLE g_log = INVALID_HANDLE_VALUE;
 uint32_t g_events = 0;
 LONG g_started = 0;
 uintptr_t g_titleBase = 0;
+using QueryStableMapping = BOOL (WINAPI*)(uint64_t*);
+QueryStableMapping g_queryStableMapping = nullptr;
+std::atomic<bool> g_uploadEnabled{false};
+
+struct PendingWriteback {
+    uintptr_t title = 0;
+    uint32_t bytes = 0;
+    uint64_t mapping = 0;
+    std::array<uint8_t, kMaxViewBytes> data{};
+};
+
+thread_local PendingWriteback g_pendingWriteback{};
 
 void WriteLine(const char* line) noexcept {
     DWORD written = 0;
@@ -58,7 +71,7 @@ void ReportInstall(const BoxPcXsXMemHostApiV1* host, const char* status, uint32_
 // Take the hash on the CLWB caller, before the original helper and SRV bind.
 // Guard unrelated or stale pointers without making the diagnostic affect execution.
 const char* ReadView(uintptr_t title, uint64_t flushBytes, uintptr_t ctx,
-                     uint32_t& viewBytes, uint64_t& hash) noexcept {
+                     uint32_t& viewBytes, uint64_t& hash, PendingWriteback* pending) noexcept {
     __try {
         const auto* data = reinterpret_cast<const uint8_t*>(ctx);
         viewBytes = *reinterpret_cast<const uint32_t*>(data + 0x70);
@@ -70,9 +83,17 @@ const char* ReadView(uintptr_t title, uint64_t flushBytes, uintptr_t ctx,
         if (title > (std::numeric_limits<uintptr_t>::max)() - viewBytes) return "invalid-span";
         uint64_t value = 14695981039346656037ull;
         const auto* bytes = reinterpret_cast<const volatile uint8_t*>(title);
+        // A SRV that extends past the CPU write is not a complete publication.
+        const bool complete = pending && viewBytes <= flushBytes && (viewBytes & 3u) == 0u;
         for (uint32_t i = 0; i < viewBytes; ++i) {
-            value ^= bytes[i];
+            const uint8_t byte = bytes[i];
+            if (complete) pending->data[i] = byte;
+            value ^= byte;
             value *= 1099511628211ull;
+        }
+        if (complete) {
+            pending->title = title;
+            pending->bytes = viewBytes;
         }
         hash = value;
         return "hashed";
@@ -122,11 +143,23 @@ extern "C" void ViceBoxRecordPackClwb(uintptr_t title, uint64_t flushBytes,
     const DWORD tid = ::GetCurrentThreadId();
     const uintptr_t site = returnAddress - g_titleBase - 5u;
 
+    uint32_t viewBytes = 0;
+    uint64_t hash = 0;
+    const char* status = nullptr;
+    if (g_uploadEnabled.load(std::memory_order_acquire)) {
+        uint64_t before = 0, after = 0;
+        g_pendingWriteback.bytes = 0;
+        const bool stable = g_queryStableMapping(&before) && before != 0;
+        status = ReadView(title, flushBytes, ctx, viewBytes, hash, stable ? &g_pendingWriteback : nullptr);
+        if (stable && g_queryStableMapping(&after) && after == before) {
+            g_pendingWriteback.mapping = before;
+        } else {
+            g_pendingWriteback.bytes = 0;
+        }
+    }
     ::AcquireSRWLockExclusive(&g_logLock);
     if (g_log != INVALID_HANDLE_VALUE && g_events < kMaxEvents) {
-        uint32_t viewBytes = 0;
-        uint64_t hash = 0;
-        const char* status = ReadView(title, flushBytes, ctx, viewBytes, hash);
+        if (!status) status = ReadView(title, flushBytes, ctx, viewBytes, hash, nullptr);
         char line[384]{};
         std::snprintf(line, sizeof(line),
             "{\"event\":\"clwb\",\"seq\":%u,\"qpc\":%lld,\"tid\":%lu,"
@@ -147,26 +180,49 @@ extern "C" void ViceBoxRecordPackClwb(uintptr_t title, uint64_t flushBytes,
 
 namespace vicebox_hooks {
 
-void InstallTitlePackClwbTrace(HMODULE mainExe, const BoxPcXsXMemHostApiV1* host) noexcept {
-    wchar_t enabled[2]{};
-    if (::GetEnvironmentVariableW(L"PC_COMPAT_VICEBOX_PACK_CLWB_TRACE", enabled, 2) != 1 ||
-        enabled[0] != L'1' || ::InterlockedCompareExchange(&g_started, 1, 0) != 0) return;
-
-    wchar_t path[4096]{};
-    constexpr wchar_t suffix[] = L"\\pack-clwb-events.jsonl";
-    const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR",
-        path, static_cast<DWORD>(std::size(path)));
-    if (!len || len >= std::size(path) || len + std::size(suffix) > std::size(path)) {
-        ReportInstall(host, "capture-path-unavailable");
-        return;
+int __cdecl TakeTitlePackClwbWriteback(uint64_t titleAddress, size_t bytes, void* destination) noexcept {
+    if (!g_uploadEnabled.load(std::memory_order_acquire)) return 0;
+    auto& pending = g_pendingWriteback;
+    const size_t written = pending.bytes;
+    pending.bytes = 0;
+    if (!destination || written == 0 || pending.title != titleAddress || written != bytes) return 0;
+    uint64_t before = 0, after = 0;
+    if (!g_queryStableMapping(&before) || before != pending.mapping) return 0;
+    // A pointer reused by the title must still contain this publication.
+    __try {
+        if (std::memcmp(reinterpret_cast<const void*>(pending.title), pending.data.data(), written) != 0) return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
     }
-    ::CreateDirectoryW(path, nullptr);
-    std::memcpy(path + len, suffix, sizeof(suffix));
-    g_log = ::CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (g_log == INVALID_HANDLE_VALUE) {
-        ReportInstall(host, "capture-open-failed");
-        return;
+    if (!g_queryStableMapping(&after) || after != before) return 0;
+    std::memcpy(destination, pending.data.data(), written);
+    return 1;
+}
+
+void InstallTitlePackClwbHooks(HMODULE mainExe, const BoxPcXsXMemHostApiV1* host) noexcept {
+    const auto enabled = [](const wchar_t* name) noexcept {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1';
+    };
+    const bool trace = enabled(L"PC_COMPAT_VICEBOX_PACK_CLWB_TRACE");
+    const bool upload = enabled(L"PC_COMPAT_VICEBOX_PACK_CLWB_UPLOAD");
+    if ((!trace && !upload) || ::InterlockedCompareExchange(&g_started, 1, 0) != 0) return;
+
+    if (trace) {
+        wchar_t path[4096]{};
+        constexpr wchar_t suffix[] = L"\\pack-clwb-events.jsonl";
+        const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR",
+            path, static_cast<DWORD>(std::size(path)));
+        if (!len || len >= std::size(path) || len + std::size(suffix) > std::size(path)) {
+            ReportInstall(host, "capture-path-unavailable");
+        } else {
+            ::CreateDirectoryW(path, nullptr);
+            std::memcpy(path + len, suffix, sizeof(suffix));
+            g_log = ::CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (g_log == INVALID_HANDLE_VALUE) ReportInstall(host, "capture-open-failed");
+        }
+        if (!upload && g_log == INVALID_HANDLE_VALUE) return;
     }
     ReportInstall(host, "begin");
 
@@ -228,6 +284,14 @@ void InstallTitlePackClwbTrace(HMODULE mainExe, const BoxPcXsXMemHostApiV1* host
     }
 
     g_titleBase = base;
+    if (upload) {
+        if (HMODULE xmem = ::GetModuleHandleW(L"xmem.dll")) {
+            g_queryStableMapping = reinterpret_cast<QueryStableMapping>(
+                ::GetProcAddress(xmem, "XMemCompatTryGetStableMappingGeneration"));
+        }
+        if (!g_queryStableMapping) ReportInstall(host, "writeback-mapping-api-unavailable");
+        g_uploadEnabled.store(g_queryStableMapping != nullptr, std::memory_order_release);
+    }
     ViceBoxOriginalPackClwb = base + kClwbRva;
     for (size_t i = 0; i < std::size(kSites); ++i) {
         auto* code = reinterpret_cast<uint8_t*>(base + kSites[i].rva);
