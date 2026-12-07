@@ -881,10 +881,8 @@ pub(crate) fn whole_sections(p: &Program) -> Option<Program> {
 /// most compute programs) is left out, so the lanes that would have left
 /// walk the body with EXEC clear. Vector instructions and every effect are
 /// masked by EXEC already, as on the console, where the branch is taken
-/// only when no lane of the wave is left; scalar code has no effects. The
-/// body is then code every lane runs, which a console wave run as two host
-/// waves needs for the barriers of its exchanges and LDS accesses.
-/// `None` if the program has no such branch.
+/// only when no lane of the wave is left. `None` if the program has no such
+/// branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -992,8 +990,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         v
     };
-    // The region a skip of `b` to `target` leaves out, if it is a pure skip.
-    let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
+    // Whether `b` is a skip to `target`: everything reached from `first` ends at `target`
+    // without another way in, and the join sees no scalar the region changed.
+    let pure_skip = |b: usize, target: usize, first: usize| -> bool {
         let mut inside = vec![false; n];
         let mut stack = vec![first];
         while let Some(x) = stack.pop() {
@@ -1001,18 +1000,18 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 continue;
             }
             if x == b {
-                return None; // a loop back to the branch
+                return false; // a loop back to the branch
             }
             inside[x] = true;
             match p.blocks[x].exit {
-                Exit::End | Exit::Indirect => return None,
+                Exit::End | Exit::Indirect => return false,
                 exit => stack.extend(exit.successors()),
             }
         }
         // entered only through the branch
         for x in (0..n).filter(|&x| inside[x]) {
             if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
-                return None;
+                return false;
             }
         }
         // the join sees no scalar the region changed
@@ -1031,16 +1030,16 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 join.preds.iter().zip(&phi.args).filter(|(q, _)| **q == b).map(|(_, a)| root(*a)).collect();
             let within = join.preds.iter().zip(&phi.args).filter(|(q, _)| inside[**q]).map(|(_, a)| root(*a));
             if within.into_iter().any(|a| !before.contains(&a)) {
-                return None;
+                return false;
             }
         }
         // Other ways into the join than the branch and the region (an inner branch that ends
         // together with an outer one) change nothing in that: the lanes that would have
         // skipped arrive from the region instead, with the same scalars.
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
-            return None;
+            return false;
         }
-        Some(inside)
+        true
     };
     let mut blocks = p.blocks.clone();
     let mut any = false;
@@ -1051,7 +1050,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             continue;
         }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        if ends(taken) || pure_skip(b, taken, not_taken) {
             blocks[b].insts.pop();
             blocks[b].exit = Exit::Jump(not_taken);
             any = true;

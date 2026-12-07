@@ -233,8 +233,12 @@ void __cdecl InstallTitleXMemProbes(
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
         return;
     }
+    constexpr DWORD kExpectedTimestamp = 0x6AF783D4u;
+    constexpr DWORD kExpectedImageSize = 0x0B06D000u;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage <= 0x221B7E0u) {
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.TimeDateStamp != kExpectedTimestamp ||
+        nt->OptionalHeader.SizeOfImage != kExpectedImageSize) {
         return;
     }
     constexpr uint8_t kExpectedPrologue[16] = {

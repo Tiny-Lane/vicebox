@@ -814,16 +814,17 @@ fn emit_forms(
     // soldsawn's `ir::without_pops_wait`, not ported.)
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    let has_bvh = lower::ray_query::hw_rt()
+        && p.blocks
+            .iter()
+            .any(|blk| blk.insts.iter().any(|i| i.name().starts_with("image_bvh")));
     // Compute programs with LDS accesses, group barriers (`s_barrier`), or
     // `EXEC = -1` widening require wave-wide lane-mask branches so divergent
     // lanes never race on LDS, strip barrier group-sync (`fence_only`), or drop
     // lanes before `EXEC` is widened back (`VICTORY_WAVE_FOLDED=0` disables).
+    let mut eager_paired_tried = false;
     if fold::enabled() && native.stage == HwStage::Cs {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-        let has_bvh = lower::ray_query::hw_rt()
-            && p.blocks
-                .iter()
-                .any(|blk| blk.insts.iter().any(|i| i.name().starts_with("image_bvh")));
         if !native.wave64 {
             let req = fold::wave32_required_wide(p, st);
             if !req.is_empty() && !req.is_subset(&st.wide) {
@@ -851,6 +852,7 @@ fn emit_forms(
             && pairs_on()
             && fold::should_fold_eagerly(native, p, st)
         {
+            eager_paired_tried = true;
             let again = paired(c, native, p, io, res);
             if why {
                 match &again {
@@ -949,6 +951,21 @@ fn emit_forms(
             };
             Some((p, st, io, res))
         };
+        let mut paired_tried = eager_paired_tried;
+        let mut try_paired_exact = |reason: &str| -> Option<Result<(HostShader, Option<u32>), ShaderError>> {
+            if paired_tried || !pairs_on() || !pairs_first() {
+                return None;
+            }
+            paired_tried = true;
+            let again = paired(c, native, p, io, res);
+            report(reason, &again);
+            if matches!(&again, Ok((sh, wave)) if *wave != Some(64) && (!has_bvh || sh.hw_rt_ray_query)) {
+                Some(again)
+            } else {
+                lower::take_needs();
+                None
+            }
+        };
         let forms = [
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
             ("without skips", form("without skips", ir::without_skips(p, false))),
@@ -994,16 +1011,6 @@ fn emit_forms(
         // an approximate form does not take goes on as before, and the paired form stays
         // last for it (`emit_any`). (`VICTORY_WAVE_PAIRS=0` turns the paired form off here
         // too.)
-        let exactly = |approximate: Result<(HostShader, Option<u32>), ShaderError>| {
-            if pairs_on() && pairs_first() {
-                let again = paired(c, native, p, io, res);
-                report("paired lanes, before an approximate form", &again);
-                if again.is_ok() {
-                    return again;
-                }
-            }
-            approximate
-        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1014,7 +1021,11 @@ fn emit_forms(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let deep = if deep_on {
+                    form("without skips, scalars followed", ir::without_skips(p, true))
+                } else {
+                    None
+                };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
@@ -1028,13 +1039,11 @@ fn emit_forms(
                 if let Some(policy) = wide_policy {
                     // Prefer paired lanes (exact, zero in-loop barriers) before wave-wide
                     // barrier widening unless the caller explicitly forced VICTORY_WAVE_WIDE=1.
-                    if wide_option.is_none() && pairs_on() && pairs_first() {
-                        let again = paired(c, native, p, io, res);
-                        report("paired lanes, before wave-wide fallback", &again);
-                        if done(&again) {
-                            PAIRED_BEFORE_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return again;
-                        }
+                    if wide_option.is_none()
+                        && let Some(again) = try_paired_exact("paired lanes, before wave-wide fallback")
+                    {
+                        PAIRED_BEFORE_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return again;
                     }
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
@@ -1057,6 +1066,18 @@ fn emit_forms(
             if !local_on || exact_only {
                 continue;
             }
+            if idiom(p, st) == exact {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report(&format!("local waves ({})", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                if done(&local) {
+                    return if exact {
+                        local
+                    } else {
+                        try_paired_exact("paired lanes, before an approximate form")
+                            .unwrap_or(local)
+                    };
+                }
+            }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
@@ -1064,34 +1085,34 @@ fn emit_forms(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return if exact { local } else { exactly(local) };
+                        return if exact {
+                            local
+                        } else {
+                            try_paired_exact("paired lanes, before an approximate form")
+                                .unwrap_or(local)
+                        };
                     }
-                }
-            }
-            if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
-                if done(&local) {
-                    return if exact { local } else { exactly(local) };
                 }
             }
         }
         if local_on && !exact_only {
             // Last: every mask and lane read per host wave.
             if !strict {
+                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                report("local waves (APPROXIMATE, any mask)", &local);
+                if done(&local) {
+                    return try_paired_exact("paired lanes, before an approximate form")
+                        .unwrap_or(local);
+                }
                 for (name, f) in &forms {
                     if let Some((p, st, io, res)) = f {
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return exactly(local);
+                            return try_paired_exact("paired lanes, before an approximate form")
+                                .unwrap_or(local);
                         }
                     }
-                }
-                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                report("local waves (APPROXIMATE, any mask)", &local);
-                if done(&local) {
-                    return exactly(local);
                 }
             }
         }
@@ -1107,20 +1128,23 @@ fn emit_forms(
                     let again = lower::with_loose_lds(|| emit_program(c, native, p, st, io, res));
                     report(&format!("loose LDS (APPROXIMATE), {name}"), &again);
                     if done(&again) {
-                        return exactly(again);
+                        return try_paired_exact("paired lanes, before an approximate form")
+                            .unwrap_or(again);
                     }
                 }
             }
             let again = lower::with_loose_lds(|| emit_program(c, native, p, st, io, res));
             report("loose LDS (APPROXIMATE)", &again);
             if done(&again) {
-                return exactly(again);
+                return try_paired_exact("paired lanes, before an approximate form")
+                    .unwrap_or(again);
             }
             if local_on && !exact_only {
                 let local = lower::with_loose_lds(|| lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res)));
                 report("loose LDS + local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return exactly(local);
+                    return try_paired_exact("paired lanes, before an approximate form")
+                        .unwrap_or(local);
                 }
             }
         }
