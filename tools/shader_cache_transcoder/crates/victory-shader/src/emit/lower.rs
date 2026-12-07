@@ -5763,10 +5763,11 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         if self.rq_plan.eliminated_sites.contains(&(b, i)) {
+            let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
             let z = self.s.m.i32(0);
-            for &(reg, w) in &inst.writes {
+            for &(reg, _) in &inst.writes {
                 if !matches!(reg, Reg::S(126 | 127) | Reg::Scc) {
-                    self.vals.insert(w, Val::I32(z));
+                    self.write_placed(inst, reg, z, guard);
                 }
             }
             return Ok(());

@@ -289,7 +289,14 @@ uint64_t __cdecl HookedAllocateRtPoolBackingPages() noexcept
     }
     uint32_t pageCount = isXss ? kRetailXssRtPoolPages : kRetailXsxRtPoolPages;
     if (cfg.hookGame != 0u && cfg.mode != 2u) {
-        pageCount = isXss ? kExpandedXssRtPoolPages : kExpandedXsxRtPoolPages;
+        // XSS FSR Quality/Balanced/Performance renders <= 1280x720 internally, so
+        // 384 MiB (kDesktopXssRtPoolPages) is sufficient; reserve 512 MiB only for
+        // NativeAA (preset 0, 1920x1080 internal) or explicit rtPoolOverrideMb.
+        const uint32_t activeQuality =
+            (cfg.bootQualityLocked != 0u) ? cfg.bootQuality : cfg.quality;
+        pageCount = isXss
+            ? ((activeQuality == 0u) ? kExpandedXssRtPoolPages : kDesktopXssRtPoolPages)
+            : kExpandedXsxRtPoolPages;
         if (cfg.rtPoolOverrideMb >= 297u && cfg.rtPoolOverrideMb <= 1008u) {
             pageCount = std::clamp(cfg.rtPoolOverrideMb * 16u, kRetailXssRtPoolPages, kMaxSafeRtPoolPages);
         }
