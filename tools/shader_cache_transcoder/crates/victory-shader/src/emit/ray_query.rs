@@ -884,10 +884,12 @@ fn live_outs_of_region(
     du: &DefUse,
     phi_mask_users: &HashMap<Value, Vec<Value>>,
     meets: &mut crate::structure::Meets,
+    header: usize,
+    entry_pred: usize,
     region: &HashSet<usize>,
     other_ignored: &HashSet<usize>,
     extra_roots: &[Value],
-) -> (Vec<(Value, Reg)>, Vec<(Value, Reg)>) {
+) -> (Vec<(Value, Reg)>, Vec<(Value, Reg)>, HashSet<Value>) {
     // Forward cone of influence from all SSA values defined in `region`.
     // Any value outside `cone` has zero directed def-use or phi-mask path back to `region`,
     // so skipping it in backward propagation is 100% exact and avoids O(|IR|) blowup on
@@ -1261,7 +1263,105 @@ fn live_outs_of_region(
     real_out.dedup_by_key(|&mut (v, _)| v.0);
     tied_out.sort_by_key(|&(v, _)| v.0);
     tied_out.dedup_by_key(|&mut (v, _)| v.0);
-    (real_out, tied_out)
+
+    // Identify VGPR live-outs that are observed ONLY on lanes inactive at loop entry
+    // (`!hc` where `hc` holds for every write to `reg` inside `region`). Those lanes
+    // never execute any write to `reg` inside `region`, so `v` is bit-identical to the
+    // register's pre-loop entry value (`Passthrough(init)`).
+    let mut header_active: Vec<crate::structure::Bool> = Vec::with_capacity(2);
+    if st.reach[header] != crate::structure::Bool::TRUE {
+        header_active.push(st.reach[header]);
+    }
+    if let Some(exec_phi) = p.blocks[header]
+        .phis
+        .iter()
+        .find(|ph| matches!(ph.reg, Reg::S(c) if c == EXEC || c == EXEC + 1))
+    {
+        if let Some(epos) = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred) {
+            if let Some(mask_args) = st.phi_masks.get(&exec_phi.value) {
+                let em = mask_args[epos];
+                if em != crate::structure::Bool::TRUE && !header_active.contains(&em) {
+                    header_active.push(em);
+                }
+            }
+        }
+    }
+    // Keep only conditions whose SSA atoms are defined outside `region` and dominate `header`.
+    let hc_atoms_dom_blk = |hc: crate::structure::Bool, blk: usize| -> bool {
+        st.bools.support(hc).into_iter().all(|atom| {
+            let av = match atom {
+                crate::structure::Atom::Lane(v)
+                | crate::structure::Atom::Uniform(v)
+                | crate::structure::Atom::Phi(v)
+                | crate::structure::Atom::Quad(v)
+                | crate::structure::Atom::Opaque(v) => v,
+                crate::structure::Atom::Constant(_) => return true,
+            };
+            du.def_block(av)
+                .is_some_and(|db| !region.contains(&db) && cfg.dominates(db, blk))
+        })
+    };
+    header_active.retain(|&hc| hc_atoms_dom_blk(hc, header));
+
+    let mut inactive_only: HashSet<Value> = HashSet::new();
+    if !header_active.is_empty() {
+        let mut reg_untouched_cache: HashMap<(crate::structure::Bool, Reg), bool> = HashMap::new();
+        for &(v, reg) in &real_out {
+            if !matches!(reg, Reg::V(_)) {
+                continue;
+            }
+            let Some(ctxs) = seen_ctx.get(&v) else {
+                continue;
+            };
+            if ctxs.is_empty() {
+                continue;
+            }
+            for &hc in &header_active {
+                let only_inactive_demand = ctxs.iter().all(|ctx| {
+                    if ctx.blk == usize::MAX
+                        || cfg.rpo[ctx.blk] < cfg.rpo[header]
+                        || !hc_atoms_dom_blk(hc, ctx.blk)
+                    {
+                        return false;
+                    }
+                    let mut terms = Vec::with_capacity(5);
+                    ctx.push_terms(&mut terms);
+                    terms.push((hc, true));
+                    !st.bools.meet_seen(&terms, meets)
+                });
+                if !only_inactive_demand {
+                    continue;
+                }
+                let untouched = *reg_untouched_cache.entry((hc, reg)).or_insert_with(|| {
+                    for &rb in region {
+                        for (ii, inst) in p.blocks[rb].insts.iter().enumerate() {
+                            if !inst.writes.iter().any(|&(wr, _)| wr == reg) {
+                                continue;
+                            }
+                            let mut terms = Vec::with_capacity(3);
+                            terms.push((hc, false));
+                            if st.reach[rb] != crate::structure::Bool::TRUE {
+                                terms.push((st.reach[rb], true));
+                            }
+                            if let Some(gd) = st.guards[rb][ii] {
+                                terms.push((gd, true));
+                            }
+                            if st.bools.meet_seen(&terms, meets) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+                if untouched {
+                    inactive_only.insert(v);
+                    break;
+                }
+            }
+        }
+    }
+
+    (real_out, tied_out, inactive_only)
 }
 
 /// Returns true iff `b` is a single-block RDNA2 non-uniform descriptor waterfall loop
@@ -1453,6 +1553,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
     // explicitly seeding their ray inputs & callback external reads as live roots)
     // avoids false live-outs when dead scratch registers flow into a second BVH loop.
     let mut active: Vec<bool> = vec![true; pending.len()];
+    let mut extra_live_init_roots: Vec<Vec<Value>> = vec![Vec::new(); pending.len()];
     let mut final_post_loads: HashMap<Site, AttrLoad> = HashMap::new();
     let mut final_post_elim: HashSet<Site> = HashSet::new();
 
@@ -1494,12 +1595,14 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                         }
                     }
                 }
+                roots.extend(&extra_live_init_roots[qi]);
             }
             per_region_roots.push(roots);
         }
 
         // Step 2: Classify live-outs for every active region.
         let mut any_dropped = false;
+        let mut roots_changed = false;
         for qi in 0..pending.len() {
             if !active[qi] {
                 continue;
@@ -1537,6 +1640,24 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
             );
             match res {
                 Ok((live_outs, inst_defs, tri_defs)) => {
+                    for &(_, kind) in &live_outs {
+                        let init_rv = match kind {
+                            LiveOutKind::CommittedRayT { init }
+                            | LiveOutKind::CommittedBaryU { init }
+                            | LiveOutKind::CommittedBaryV { init }
+                            | LiveOutKind::CommittedFrontFace { init }
+                            | LiveOutKind::CommittedInstPtr { init }
+                            | LiveOutKind::CommittedTriPtr { init }
+                            | LiveOutKind::Passthrough(init) => Some(init),
+                            _ => None,
+                        };
+                        if let Some(RayVal::Value(iv)) = init_rv {
+                            if !extra_live_init_roots[qi].contains(&iv) {
+                                extra_live_init_roots[qi].push(iv);
+                                roots_changed = true;
+                            }
+                        }
+                    }
                     pending[qi].query.live_outs = live_outs;
                     pending[qi].inst_ptr_defs = inst_defs;
                     pending[qi].tri_ptr_defs = tri_defs;
@@ -1564,6 +1685,9 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                 }
                 return plan;
             }
+            continue;
+        }
+        if roots_changed {
             continue;
         }
 
@@ -1732,8 +1856,8 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
     plan.eliminated_sites.extend(final_post_elim);
 
     // Eliminate or const-replace pre-loop `[TLAS + 48]` root header loads when
-    // all loops consuming them have been lifted.
-    collect_preloop_tlas_header_loads(parts, &du, &lifted_tlas_loads, &mut plan);
+    // the loops consuming or guarded by them have been lifted.
+    collect_preloop_tlas_header_loads(parts, &cfg, &du, &regions, &lifted_tlas_loads, &mut plan);
 
     if why_enabled() {
         eprintln!(
@@ -3318,7 +3442,7 @@ fn classify_region_live_outs(
     let header = region.outer.header;
     let entry_pred = region.outer.entries[0];
 
-    let (raw_live_outs, tied_live_outs) = live_outs_of_region(
+    let (raw_live_outs, tied_live_outs, inactive_only) = live_outs_of_region(
         p,
         analysis_st,
         parts.st,
@@ -3327,6 +3451,8 @@ fn classify_region_live_outs(
         du,
         phi_mask_users,
         meets,
+        header,
+        entry_pred,
         region_blocks,
         other_ignored,
         extra_roots,
@@ -3399,6 +3525,13 @@ fn classify_region_live_outs(
             &tb_inst_aliases,
             &tb_tri_aliases,
         )
+        .or_else(|| {
+            if !inactive_only.contains(&v) || !matches!(reg, Reg::V(_)) {
+                return None;
+            }
+            resolve_inactive_vgpr_init(p, cfg, du, header, entry_pred, region_blocks, v, reg)
+                .map(LiveOutKind::Passthrough)
+        })
         .ok_or_else(|| {
             let def_s = match du.def.get(&v) {
                 Some(Def::Phi(pb, pi)) => format!("phi B{pb} args={:?}", p.blocks[*pb].phis[*pi].args.iter().map(|a| a.0).collect::<Vec<_>>()),
@@ -4799,8 +4932,47 @@ fn classify_bvh_global_load(
                         }
                     }
                     "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
-                        for rv in real_src_reads(p, dinst) {
-                            work.push((rv, allow_off));
+                        let srcs = real_src_reads(p, dinst);
+                        if srcs.is_empty()
+                            && dn == "v_mov_b32"
+                            && matches!(inst_const_u32(dinst), Some(0 | 0xFFFF_FFFF))
+                        {
+                            // Guarded constant miss-clear (`if (miss) inst_off = -1 / 0`)
+                            // preserves the tied-dst `old` address value on active hit lanes.
+                            if let Some(&(dst_reg @ Reg::V(_), _)) = dinst.writes.first() {
+                                if let Some(old) = dinst.read(dst_reg) {
+                                    work.push((old, allow_off));
+                                }
+                            }
+                        } else {
+                            for rv in srcs {
+                                work.push((rv, allow_off));
+                            }
+                        }
+                    }
+                    "v_readlane_b32" => {
+                        if let Fields::Valu(vf) = &dinst.fields {
+                            if let Some(RayVal::Value(rv)) = vf.src.first().and_then(|op| operand_ray_val(dinst, op)) {
+                                work.push((rv, false));
+                            }
+                        }
+                    }
+                    "v_cndmask_b32" => {
+                        if let Fields::Valu(vf) = &dinst.fields {
+                            for op in vf.src.iter().take(2) {
+                                if let Some(RayVal::Value(rv)) = operand_ray_val(dinst, op) {
+                                    work.push((rv, false));
+                                }
+                            }
+                        }
+                    }
+                    "s_cselect_b32" => {
+                        if let Fields::Sop { src, .. } = &dinst.fields {
+                            for op in src.iter().take(2) {
+                                if let Some(RayVal::Value(rv)) = operand_ray_val(dinst, op) {
+                                    work.push((rv, false));
+                                }
+                            }
                         }
                     }
                     "v_lshlrev_b64" | "s_lshl_b64" | "s_lshr_b64" | "v_lshrrev_b64"
@@ -5050,8 +5222,45 @@ fn is_inst_plus_60_load(
                 }
             }
             "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
-                for rv in real_src_reads(p, dinst) {
-                    work.push((rv, allow_off));
+                let srcs = real_src_reads(p, dinst);
+                if srcs.is_empty()
+                    && dinst.name() == "v_mov_b32"
+                    && matches!(inst_const_u32(dinst), Some(0 | 0xFFFF_FFFF))
+                {
+                    if let Some(&(dst_reg @ Reg::V(_), _)) = dinst.writes.first() {
+                        if let Some(old) = dinst.read(dst_reg) {
+                            work.push((old, allow_off));
+                        }
+                    }
+                } else {
+                    for rv in srcs {
+                        work.push((rv, allow_off));
+                    }
+                }
+            }
+            "v_readlane_b32" => {
+                if let Fields::Valu(vf) = &dinst.fields {
+                    if let Some(RayVal::Value(rv)) = vf.src.first().and_then(|op| operand_ray_val(dinst, op)) {
+                        work.push((rv, false));
+                    }
+                }
+            }
+            "v_cndmask_b32" => {
+                if let Fields::Valu(vf) = &dinst.fields {
+                    for op in vf.src.iter().take(2) {
+                        if let Some(RayVal::Value(rv)) = operand_ray_val(dinst, op) {
+                            work.push((rv, false));
+                        }
+                    }
+                }
+            }
+            "s_cselect_b32" => {
+                if let Fields::Sop { src, .. } = &dinst.fields {
+                    for op in src.iter().take(2) {
+                        if let Some(RayVal::Value(rv)) = operand_ray_val(dinst, op) {
+                            work.push((rv, false));
+                        }
+                    }
                 }
             }
             "v_add_co_u32" | "v_add_nc_u32" | "s_add_u32" => {
@@ -6671,16 +6880,225 @@ fn find_merged_selector(
     None
 }
 
+/// Resolves the pre-loop entry value of a VGPR `reg` known to be observed only on
+/// inactive lanes (`!header_active`) that never modify `reg` inside `region_blocks`.
+fn resolve_inactive_vgpr_init(
+    p: &Program,
+    cfg: &Cfg,
+    du: &DefUse,
+    header: usize,
+    entry_pred: usize,
+    region_blocks: &HashSet<usize>,
+    v: Value,
+    reg: Reg,
+) -> Option<RayVal> {
+    if let Some(hphi) = p.blocks[header].phis.iter().find(|phi| phi.reg == reg) {
+        if let Some(ep) = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred) {
+            if let Some(rv) = resolve_entry_ray_val(
+                p,
+                cfg,
+                du,
+                header,
+                entry_pred,
+                region_blocks,
+                hphi.args[ep],
+            ) {
+                return Some(rv);
+            }
+        }
+    }
+    // Fallback when `header` has no phi for `reg` (non-loop-carried VGPR overwritten
+    // inside `region_blocks` on active lanes only): trace phis and tied-dst `old` reads
+    // of `reg` back to a unique dominating pre-loop value.
+    let mut work = vec![v];
+    let mut seen = HashSet::new();
+    let mut init: Option<RayVal> = None;
+    while let Some(cur) = work.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        let Some(db) = du.def_block(cur) else {
+            return None;
+        };
+        if !region_blocks.contains(&db) {
+            let rv = resolve_entry_ray_val(p, cfg, du, header, entry_pred, region_blocks, cur)?;
+            match init {
+                None => init = Some(rv),
+                Some(prev) if prev == rv => {}
+                Some(_) => return None,
+            }
+            continue;
+        }
+        match du.def.get(&cur).copied()? {
+            Def::Phi(pb, pi) => {
+                if pb == header {
+                    let ep = p.blocks[pb].preds.iter().position(|&pr| pr == entry_pred)?;
+                    work.push(p.blocks[pb].phis[pi].args[ep]);
+                } else {
+                    for &arg in &p.blocks[pb].phis[pi].args {
+                        work.push(arg);
+                    }
+                }
+            }
+            Def::Inst(ib, ii, wreg) if wreg == reg => {
+                let old = p.blocks[ib].insts[ii].read(reg)?;
+                work.push(old);
+            }
+            _ => return None,
+        }
+    }
+    init
+}
+
+/// Returns the data-operand register reads of an address-computing instruction
+/// (excluding lane indices on `v_readlane_b32`, select predicates on `v_cndmask_b32`
+/// / `s_cselect_b32`, EXEC, SCC, and tied-dst reads).
+fn tlas_addr_data_reads(inst: &Inst) -> Vec<Value> {
+    let name = inst.name();
+    let mut out = Vec::new();
+    let mut push_op = |op: &Operand| match *op {
+        Operand::Scalar { code, dwords } if code <= 105 => {
+            for k in 0..dwords {
+                if let Some(rv) = inst.read(Reg::S(code + k)) {
+                    if !out.contains(&rv) {
+                        out.push(rv);
+                    }
+                }
+            }
+        }
+        Operand::Vector { reg, dwords } => {
+            for k in 0..dwords {
+                if let Some(rv) = inst.read(Reg::V(reg + k)) {
+                    if !out.contains(&rv) {
+                        out.push(rv);
+                    }
+                }
+            }
+        }
+        _ => {}
+    };
+    match &inst.fields {
+        Fields::Sop { src, .. } => {
+            let limit = if name == "s_cselect_b32" { 2 } else { src.len() };
+            for op in src.iter().take(limit) {
+                push_op(op);
+            }
+        }
+        Fields::Valu(vf) => {
+            let limit = match name {
+                "v_readlane_b32" => 1,
+                "v_cndmask_b32" => 2,
+                _ => vf.src.len(),
+            };
+            for op in vf.src.iter().take(limit) {
+                push_op(op);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Returns whether `target` is reachable from `start` along forward CFG edges
+/// (bounded by `cfg.rpo[target]`).
+fn forward_reachable(p: &Program, cfg: &Cfg, start: usize, target: usize) -> bool {
+    if start == target {
+        return true;
+    }
+    let limit = cfg.rpo[target];
+    if limit == usize::MAX || cfg.rpo[start] >= limit {
+        return false;
+    }
+    let mut work = vec![start];
+    let mut seen = HashSet::new();
+    seen.insert(start);
+    while let Some(cur) = work.pop() {
+        for succ in p.blocks[cur].exit.successors() {
+            if succ == target {
+                return true;
+            }
+            if succ < cfg.rpo.len()
+                && cfg.rpo[succ] > cfg.rpo[cur]
+                && cfg.rpo[succ] < limit
+                && seen.insert(succ)
+            {
+                work.push(succ);
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether every guard compare in `guard_blocks` gates only lifted BVH loop(s):
+/// among the private branch arms of the guard (successors not reachable from another
+/// successor of the same branch, excluding the skip/merge target), at least one arm
+/// dominates a lifted header and no arm dominates any unlifted BVH loop header.
+fn guards_only_lifted_loops(
+    p: &Program,
+    cfg: &Cfg,
+    guard_blocks: &[usize],
+    plan: &Plan,
+    unlifted_headers: &HashSet<usize>,
+) -> bool {
+    if unlifted_headers.is_empty() {
+        return true;
+    }
+    for &gb in guard_blocks {
+        let mut br_blk = gb;
+        for _ in 0..4 {
+            match p.blocks[br_blk].exit {
+                crate::ir::Exit::Jump(next) if next != br_blk => br_blk = next,
+                _ => break,
+            }
+        }
+        let succs: Vec<usize> = p.blocks[br_blk]
+            .exit
+            .successors()
+            .into_iter()
+            .filter(|&s| s < cfg.rpo.len() && cfg.rpo[s] != usize::MAX && cfg.rpo[s] > cfg.rpo[br_blk])
+            .collect();
+        if succs.is_empty() {
+            return false;
+        }
+        // Keep only private branch arms (exclude skip/merge targets reachable from another arm).
+        let arms: Vec<usize> = succs
+            .iter()
+            .copied()
+            .filter(|&s| !succs.iter().any(|&other| other != s && forward_reachable(p, cfg, other, s)))
+            .collect();
+        if arms.is_empty() {
+            return false;
+        }
+        let gates_lifted = arms
+            .iter()
+            .any(|&s| plan.by_header.keys().any(|&lh| cfg.dominates(s, lh)));
+        let gates_unlifted = arms
+            .iter()
+            .any(|&s| unlifted_headers.iter().any(|&uh| cfg.dominates(s, uh)));
+        if !gates_lifted || gates_unlifted {
+            return false;
+        }
+    }
+    true
+}
+
 /// Eliminates dead Template A `[TLAS + 48]` pre-loop root loads or replaces Template B
-/// `[TLAS + 48]` empty-TLAS guard loads with constant `1` once all loops using that TLAS
-/// have been lifted.
+/// `[TLAS + 48]` empty-TLAS guard loads with constant `1` once the loops consuming or
+/// guarded by them have been lifted.
 fn collect_preloop_tlas_header_loads(
     parts: &Parts,
+    cfg: &Cfg,
     du: &DefUse,
+    regions: &[BvhRegion],
     lifted_tlas_loads: &HashSet<Site>,
     plan: &mut Plan,
 ) {
     let p = parts.p;
+    let unlifted_headers: HashSet<usize> = regions
+        .iter()
+        .map(|r| r.outer.header)
+        .filter(|h| !plan.by_header.contains_key(h))
+        .collect();
     for &(site, addr) in &parts.res.scalar {
         if addr.param != crate::resource::MEMORY || !plan.is_live_site(site.0, site.1) {
             continue;
@@ -6707,63 +7125,149 @@ fn collect_preloop_tlas_header_loads(
             if !seen.insert(v) {
                 continue;
             }
-            let Some(Def::Inst(db, di, _)) = du.def.get(&v).copied() else {
-                continue;
-            };
-            if lifted_tlas_loads.contains(&(db, di)) {
-                hits_lifted_tlas = true;
-                continue;
-            }
-            let dinst = &p.blocks[db].insts[di];
-            if matches!(dinst.fields, Fields::Flat { .. } | Fields::Smem { .. }) {
-                hits_other_load = true;
-                continue;
-            }
-            if matches!(
-                dinst.name(),
-                "s_and_b32" | "s_or_b32" | "s_mov_b32" | "v_mov_b32" | "v_or_b32" | "s_lshl_b64" | "s_lshr_b64"
-            ) {
-                for rv in real_src_reads(p, dinst) {
-                    work.push(rv);
+            match du.def.get(&v).copied() {
+                Some(Def::Phi(pb, pi)) => {
+                    for &arg in &p.blocks[pb].phis[pi].args {
+                        work.push(arg);
+                    }
                 }
+                Some(Def::Inst(db, di, _)) => {
+                    if lifted_tlas_loads.contains(&(db, di)) {
+                        hits_lifted_tlas = true;
+                        continue;
+                    }
+                    let dinst = &p.blocks[db].insts[di];
+                    if matches!(dinst.fields, Fields::Flat { .. } | Fields::Smem { .. }) {
+                        hits_other_load = true;
+                        continue;
+                    }
+                    if matches!(
+                        dinst.name(),
+                        "s_and_b32"
+                            | "v_and_b32"
+                            | "s_or_b32"
+                            | "v_or_b32"
+                            | "s_mov_b32"
+                            | "s_mov_b64"
+                            | "v_mov_b32"
+                            | "v_mov_b64"
+                            | "v_readfirstlane_b32"
+                            | "v_readlane_b32"
+                            | "v_cndmask_b32"
+                            | "s_cselect_b32"
+                            | "s_lshl_b64"
+                            | "s_lshr_b64"
+                            | "v_lshlrev_b64"
+                            | "v_lshrrev_b64"
+                            | "s_add_u32"
+                            | "s_addc_u32"
+                            | "v_add_co_u32"
+                            | "v_add_co_ci_u32"
+                    ) {
+                        for rv in tlas_addr_data_reads(dinst) {
+                            work.push(rv);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if !hits_lifted_tlas || hits_other_load {
             continue;
         }
         let Some(&(_, w)) = inst.writes.first() else { continue };
-        // Check all uses of `w`:
+        // Check all transitive uses of `w`:
         // - If all uses are inside eliminated/skipped blocks -> `eliminated_sites`!
-        // - If used ONLY by `s_cmp_gt_i32` / `s_cmp_lg_u32` (guarding a lifted loop) -> `const_replacements -> 1`!
-        let uses = du.uses.get(&w).map(Vec::as_slice).unwrap_or(&[]);
+        // - If used ONLY by zero-compare guards (`s_cmp_gt_i32` / `v_cmp_gt_i32` / etc.)
+        //   gating lifted loop(s) -> `const_replacements -> 1`!
         let mut all_in_skipped = true;
         let mut all_guard_cmp = true;
-        for u in uses {
-            match *u {
-                Use::Phi(pb, _, _) => {
-                    if !plan.skipped_blocks.contains(&pb) && !plan.by_header.contains_key(&pb) {
+        let mut guard_blocks: Vec<usize> = Vec::new();
+        let mut uwork = vec![w];
+        let mut useen = HashSet::new();
+        while let Some(cur) = uwork.pop() {
+            if !useen.insert(cur) {
+                continue;
+            }
+            let uses = du.uses.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
+            for u in uses {
+                match *u {
+                    Use::Phi(pb, _, _) => {
+                        if !plan.skipped_blocks.contains(&pb) && !plan.by_header.contains_key(&pb) {
+                            all_in_skipped = false;
+                            all_guard_cmp = false;
+                        }
+                    }
+                    Use::Inst(ub, ui) => {
+                        if !plan.is_live_site(ub, ui) {
+                            continue;
+                        }
+                        let uinst = &p.blocks[ub].insts[ui];
+                        if !real_src_reads(p, uinst).contains(&cur) {
+                            continue;
+                        }
                         all_in_skipped = false;
-                        all_guard_cmp = false;
-                    }
-                }
-                Use::Inst(ub, ui) => {
-                    if !plan.is_live_site(ub, ui) {
-                        continue;
-                    }
-                    let uinst = &p.blocks[ub].insts[ui];
-                    if !real_src_reads(p, uinst).contains(&w) {
-                        continue;
-                    }
-                    all_in_skipped = false;
-                    if !matches!(uinst.name(), "s_cmp_gt_i32" | "s_cmp_lg_u32" | "s_cmp_eq_u32" | "v_mov_b32" | "s_mov_b32") {
-                        all_guard_cmp = false;
+                        let uname = uinst.name();
+                        if matches!(uname, "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32") {
+                            if let Some(&(_, cw)) = uinst.writes.first() {
+                                uwork.push(cw);
+                            } else {
+                                all_guard_cmp = false;
+                            }
+                        } else if matches!(
+                            uname,
+                            "s_cmp_gt_i32"
+                                | "s_cmp_lg_u32"
+                                | "s_cmp_eq_u32"
+                                | "s_cmp_lt_i32"
+                                | "s_cmp_ge_i32"
+                                | "s_cmp_le_i32"
+                                | "v_cmp_gt_i32"
+                                | "v_cmp_ne_u32"
+                                | "v_cmp_eq_u32"
+                                | "v_cmp_lt_i32"
+                                | "v_cmp_ge_i32"
+                                | "v_cmp_le_i32"
+                                | "v_cmpx_gt_i32"
+                                | "v_cmpx_ne_u32"
+                                | "v_cmpx_eq_u32"
+                                | "v_cmpx_lt_i32"
+                        ) {
+                            let ops: &[Operand] = match &uinst.fields {
+                                Fields::Sop { src, .. } => src,
+                                Fields::Valu(vf) => &vf.src,
+                                _ => &[],
+                            };
+                            let cmp_zero = ops.iter().any(|op| {
+                                operand_const(op) == Some(0)
+                                    || operand_ray_val(uinst, op).is_some_and(|rv| {
+                                        matches!(
+                                            rv,
+                                            RayVal::Value(ov)
+                                                if ov != cur && value_const_u32(p, du, ov) == Some(0)
+                                        )
+                                    })
+                            });
+                            if cmp_zero {
+                                if !guard_blocks.contains(&ub) {
+                                    guard_blocks.push(ub);
+                                }
+                            } else {
+                                all_guard_cmp = false;
+                            }
+                        } else {
+                            all_guard_cmp = false;
+                        }
                     }
                 }
             }
         }
         if all_in_skipped {
             plan.eliminated_sites.insert(site);
-        } else if all_guard_cmp && name == "s_load_dword" {
+        } else if all_guard_cmp
+            && !guard_blocks.is_empty()
+            && guards_only_lifted_loops(p, cfg, &guard_blocks, plan, &unlifted_headers)
+        {
             plan.const_replacements.insert(site, 1);
         }
     }
@@ -8073,5 +8577,53 @@ mod tests {
         validator
             .validate(&mut dxil)
             .expect("paired-lane dual RayQuery DXIL container must pass dxil.dll validation");
+    }
+
+    #[test]
+    fn guards_only_lifted_loops_distinguishes_sequential_lifted_and_unlifted_loops() {
+        use crate::ir::{Block, Exit};
+        // CFG:
+        // B0 (guard1) -> Branch(taken=B3 [skip loop1], not_taken=B1 [pre1])
+        // B1 (pre1)   -> Jump(B2)
+        // B2 (loop1, lifted) -> Branch(taken=B2, not_taken=B3)
+        // B3 (guard2) -> Branch(taken=B6 [skip loop2], not_taken=B4 [pre2])
+        // B4 (pre2)   -> Jump(B5)
+        // B5 (loop2, unlifted) -> Branch(taken=B5, not_taken=B6)
+        // B6 (end)    -> End
+        let mk_blk = |preds: Vec<usize>, exit: Exit| Block {
+            offset: 0,
+            preds,
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        };
+        let p = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: vec![
+                mk_blk(vec![], Exit::Branch { taken: 3, not_taken: 1 }),
+                mk_blk(vec![0], Exit::Jump(2)),
+                mk_blk(vec![1, 2], Exit::Branch { taken: 2, not_taken: 3 }),
+                mk_blk(vec![0, 2], Exit::Branch { taken: 6, not_taken: 4 }),
+                mk_blk(vec![3], Exit::Jump(5)),
+                mk_blk(vec![4, 5], Exit::Branch { taken: 5, not_taken: 6 }),
+                mk_blk(vec![3, 5], Exit::End),
+            ],
+            inputs: Vec::new(),
+        };
+        let cfg = Cfg::build(&p);
+        let mut plan = Plan::default();
+        plan.by_header.insert(2, 0);
+        let mut unlifted = HashSet::new();
+        unlifted.insert(5);
+
+        assert!(
+            guards_only_lifted_loops(&p, &cfg, &[0], &plan, &unlifted),
+            "guard B0 of lifted loop B2 must be replaced even when sequential unlifted loop B5 follows"
+        );
+        assert!(
+            !guards_only_lifted_loops(&p, &cfg, &[3], &plan, &unlifted),
+            "guard B3 of unlifted loop B5 must NOT be replaced"
+        );
     }
 }
