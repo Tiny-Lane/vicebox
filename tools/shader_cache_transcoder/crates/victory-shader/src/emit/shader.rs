@@ -47,7 +47,6 @@ pub const SLOT_VIEW_ADDRESSES_COUNT: u32 = SLOT_STRIDES_COUNT;
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
@@ -885,7 +884,7 @@ impl Shader {
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
-        // picked from the heap (VIctory a1a2077a).
+        // picked from the heap.
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         let raw_uav_tail_masks = if compute && !direct_heap.resource_heap_buffer_uav {
             self.m.raw_uav_tail_masks()
@@ -1207,7 +1206,7 @@ impl Shader {
             .m
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
-        let ident = self.m.md_str("victory");
+        let ident = self.m.md_str("victory-shader");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);

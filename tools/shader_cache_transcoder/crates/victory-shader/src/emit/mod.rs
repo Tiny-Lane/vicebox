@@ -614,8 +614,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    // Backport from victory-fork 597e8fa: only rewrite the exact known
-    // water tile program on a Wave32 host. Preserve the PCSH runtime ABI.
+    // Only rewrite the exact known water tile program on a Wave32 host,
+    // preserving the PCSH runtime ABI.
     if lower::host_max_wave() == 32 && c.digest == water_tile_slots::CONTAINER
         && water_tile_slots::on()
     {
@@ -1248,8 +1248,7 @@ fn emit_forms(
         }
         other => other,
     };
-    // (cool_fox 8cc31ab; `VICTORY_WAVE64_REFUSE=0`: handed over as a 64-lane shader, which
-    // the driver then refuses, as victory-dev before D1)
+    // (`VICTORY_WAVE64_REFUSE=0`: hand over as a 64-lane shader even on wave32 hosts.)
     let supported = |(shader, wave): (HostShader, Option<u32>)| {
         if wave == Some(64) && lower::host_max_wave() == 32 && wave64_refuse() {
             Err(ShaderError::Unsupported {
@@ -1661,7 +1660,6 @@ fn emit_program_plain(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
     // Vertex and mesh shaders both declare per-vertex output interpolation in PSV0.
     if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
@@ -1914,7 +1912,12 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        static DUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!(
+            "pcsh-dxil-dump-{}-{seq}.dxil",
+            std::process::id()
+        ));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -4713,6 +4716,278 @@ mod barycentric_tests {
             assert!(
                 !ir_txt.contains("legacyF16ToF32"),
                 "d16 integer image_store must not run legacyF16ToF32"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_image_load_and_store_lowering_cases() {
+        let build_store_cs = |body: &[u32]| -> HostShader {
+            // s0: root constant selector; s2: UAV texture table -> s[8:15].
+            // v0 stays threadIdInGroup.x (runtime value), v1 = 0.
+            let mut words = vec![
+                0xBE84_0302, // s_mov_b32 s4, s2
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E02_0280, // v_mov_b32 v1, 0
+            ];
+            words.extend_from_slice(body);
+            words.push(0xBF81_0000); // s_endpgm
+            let native = crate::native::NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    crate::native::RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::native::RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 2,
+                        slot: 1,
+                    },
+                ],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 2,
+                    slot: 1,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 3 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let bytes = crate::dxbc::build(&[]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            validate(&shader);
+            shader
+        };
+
+        let build_load_cs = |body: &[u32]| -> HostShader {
+            // s4: UAV buffer table -> s[8:11], s6: SRV 2D image table -> s[16:23].
+            let mut words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0xF40C_0403,
+                0xFA00_0000, // s_load_dwordx8 s[16:23], s[6:7], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E02_0300, // v_mov_b32 v1, v0
+                0x7E04_0280, // v_mov_b32 v2, 0
+                0xF000_0108,
+                0x0004_0501, // image_load v5, v[1:2], s[16:23] dmask:0x1 dim:2D
+            ];
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[
+                0xE070_0000,
+                0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+                0xBF81_0000, // s_endpgm
+            ]);
+            let native = crate::native::NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    crate::native::RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 0,
+                    },
+                    crate::native::RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 1,
+                    },
+                ],
+                used: vec![
+                    crate::native::UsedResource {
+                        kind: crate::native::ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 0,
+                    },
+                    crate::native::UsedResource {
+                        kind: crate::native::ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 6,
+                        slot: 1,
+                    },
+                ],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let bytes = crate::dxbc::build(&[]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            validate(&shader);
+            shader
+        };
+
+        // 1) Integer-only image_load (v_lshrrev_b32) -> textureLoad.i32
+        let int_load = build_load_cs(&[0x2C00_0A84]); // v_lshrrev_b32 v0, 4, v5
+        if let Some(ir_txt) = super::tests::dump_dxil(&int_load.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureLoad.i32"),
+                "integer-only image_load must use textureLoad.i32:\n{ir_txt}"
+            );
+            assert!(
+                !ir_txt.contains("dx.op.textureLoad.f32"),
+                "integer-only image_load must not use textureLoad.f32"
+            );
+        }
+
+        // 2) Float abs (v_and_b32 0x7FFF_FFFF -> v_add_f32) stays textureLoad.f32
+        let flt_load = build_load_cs(&[
+            0x360A_0AFF,
+            0x7FFF_FFFF, // v_and_b32 v5, 0x7FFF_FFFF, v5
+            0x0600_0B05, // v_add_f32 v0, v5, v5
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&flt_load.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureLoad.f32"),
+                "float abs image_load must stay textureLoad.f32:\n{ir_txt}"
+            );
+            assert!(
+                !ir_txt.contains("dx.op.textureLoad.i32"),
+                "float abs image_load must not use textureLoad.i32"
+            );
+        }
+
+        // 3) Constant 0xFFFF_FFFF (-1) sentinel store -> textureStore.i32
+        let neg1_store = build_store_cs(&[
+            0x7E04_02C1, // v_mov_b32 v2, -1
+            0x7E06_02C1, // v_mov_b32 v3, -1
+            0x7E08_02C1, // v_mov_b32 v4, -1
+            0x7E0A_02C1, // v_mov_b32 v5, -1
+            0xF020_0F08,
+            0x0002_0200, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf dim:2D unorm
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&neg1_store.dxil) {
+            assert!(ir_txt.contains("dx.op.textureStore.i32"), "sentinel -1 store:\n{ir_txt}");
+            assert!(!ir_txt.contains("dx.op.textureStore.f32"));
+        }
+
+        // 4) Single-channel [packed, 0, 0, 0] store -> textureStore.i32
+        let single_ch_store = build_store_cs(&[
+            0x3804_00FF,
+            0x1234_5678, // v_or_b32 v2, 0x1234_5678, v0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xF020_0F08,
+            0x0002_0200,
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&single_ch_store.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureStore.i32"),
+                "single-channel packed store:\n{ir_txt}"
+            );
+            assert!(!ir_txt.contains("dx.op.textureStore.f32"));
+        }
+
+        // 5) Integer fptoui + v_cndmask_b32 shadow-mask store -> textureStore.i32
+        let cvt_sel_store = build_store_cs(&[
+            0x7E0C_0F00, // v_cvt_u32_f32 v6, v0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0x0204_0C80, // v_cndmask_b32 v2, 0, v6, vcc_lo
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7E08_0302, // v_mov_b32 v4, v2
+            0x7E0A_0302, // v_mov_b32 v5, v2
+            0xF020_0F08,
+            0x0002_0200,
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&cvt_sel_store.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureStore.i32"),
+                "fptoui + select store:\n{ir_txt}"
+            );
+            assert!(!ir_txt.contains("dx.op.textureStore.f32"));
+        }
+
+        // 6) Float v_add_f32 + v_cndmask_b32 store stays textureStore.f32
+        let flt_sel_store = build_store_cs(&[
+            0x060C_00F2, // v_add_f32 v6, 1.0, v0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0x0204_0C80, // v_cndmask_b32 v2, 0, v6, vcc_lo
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7E08_0302, // v_mov_b32 v4, v2
+            0x7E0A_0302, // v_mov_b32 v5, v2
+            0xF020_0F08,
+            0x0002_0200,
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&flt_sel_store.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureStore.f32"),
+                "float + select store must stay textureStore.f32:\n{ir_txt}"
+            );
+            assert!(!ir_txt.contains("dx.op.textureStore.i32"));
+        }
+
+        // 7) Tail-merged dual-format PHI (packed R9G9B9E5 edge vs float RGBA16F edge)
+        let dual_phi_store = build_store_cs(&[
+            0xBF06_8000, // idx 0: s_cmp_eq_u32 s0, 0
+            0xBF84_0006, // idx 1: s_cbranch_scc0 +6 -> idx 8 (float edge)
+            0x3804_00FF,
+            0x7F80_0001, // idx 2..3: v_or_b32 v2, 0x7F80_0001, v0
+            0x7E06_0302, // idx 4: v_mov_b32 v3, v2
+            0x7E08_0302, // idx 5: v_mov_b32 v4, v2
+            0x7E0A_0302, // idx 6: v_mov_b32 v5, v2
+            0xBF82_0004, // idx 7: s_branch +4 -> idx 12 (merge)
+            0x0604_00F2, // idx 8: v_add_f32 v2, 1.0, v0
+            0x0606_00F4, // idx 9: v_add_f32 v3, 2.0, v0
+            0x0608_00F6, // idx 10: v_add_f32 v4, 4.0, v0
+            0x7E0A_0280, // idx 11: v_mov_b32 v5, 0
+            0xF020_0F08,
+            0x0002_0200, // idx 12..13: image_store v[2:5], v[0:1], s[8:15]
+        ]);
+        if let Some(ir_txt) = super::tests::dump_dxil(&dual_phi_store.dxil) {
+            assert!(
+                ir_txt.contains("dx.op.textureStore.i32")
+                    && ir_txt.contains("dx.op.textureStore.f32"),
+                "tail-merged dual-format PHI store must emit both i32 and f32 paths:\n{ir_txt}"
             );
         }
     }

@@ -160,7 +160,7 @@ fn lowered_counted(
     })
 }
 
-/// Backport of victory-fork's regression for a two-dimensional Wave32 group.
+/// Regression test for a two-dimensional Wave32 group thread-ID assignment.
 #[test]
 fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     let words = [
@@ -768,7 +768,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
 }
 
 /// A dispatch counted in threads: of the last group only the lanes below the
-/// count store (after DexNom/VIctory bc3cd4b0).
+/// count store.
 #[test]
 fn the_lanes_past_a_count_of_threads_do_not_run() {
     // Each lane that runs adds 1 to counter[local x].
@@ -1992,11 +1992,12 @@ fn divergent_self_loop_lds_is_marked_divergent_and_widened_without_deadlock() {
     }
 }
 
-/// R34: A multi-block divergent loop (`H -> B -> H` with `LaneExit::Jump(H)` back-edge
-/// and LDS in `H`, `B`, and post-loop `exit`) must:
+/// R34/R35: A multi-block divergent loop (`H -> B -> H` with `LaneExit::Jump(H)`
+/// back-edge and LDS in `H`, `B`, and post-loop `exit`) must:
 /// 1) mark both `H` (the exit branch `d`) and `B` non-all-lane while keeping `exit` all-lane;
-/// 2) downgrade even post-loop `exit` `single_warp_lds_sync` barriers to `8` when un-widened
-///    because `B`'s divergent `LaneExit::Jump` back-edge can take `abort_block` (`ret void`);
+/// 2) cap iterations cleanly at the dominating exit branch `H` (zero `abort_block`
+///    `ret void`) so post-loop `exit` preserves `barrier(80, 9)` while divergent
+///    loop-body blocks use deadlock-free intra-warp `waveActiveBit.i32` + `barrier(80, 8)`;
 /// 3) widen `H` to wave-wide in full `emit` and execute cleanly on hardware without deadlock.
 #[test]
 fn divergent_multiblock_loop_and_post_abort_lds_barrier_safety() {
@@ -2016,7 +2017,7 @@ fn divergent_multiblock_loop_and_post_abort_lds_barrier_safety() {
     // Block 2 (loop latch with LaneExit::Jump back-edge to block 1):
     w.extend(ds(0x36, 5, 3, 0, 0)); // ds_read_b32 v5, v3
     w.push(sopp(0x02, -8));         // s_branch -8 -> block 1
-    // Block 3 (exit, reachable after divergent Jump back-edge):
+    // Block 3 (exit, strictly post-dominating loop with capped Jump back-edge):
     w.extend(ds(0x36, 4, 3, 0, 0)); // ds_read_b32 v4, v3
     w.extend(store(4, 3, 0));
 
@@ -2047,10 +2048,15 @@ fn divergent_multiblock_loop_and_post_abort_lds_barrier_safety() {
     };
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let raw = lower::lower(&parts).expect("raw lower");
-    assert!(
-        !raw.barrier_modes.is_empty() && raw.barrier_modes.iter().all(|&m| m == 8),
-        "un-widened divergent Jump-latch loop + post-loop LDS must emit only barrier(80, 8), got {:?}",
+    assert_eq!(
+        raw.barrier_modes,
+        vec![8, 8, 8, 8, 9],
+        "capped Jump-latch loop must keep fence+wave sync (8) in divergent body and preserve barrier(80, 9) in post-loop all-lane exit, got {:?}",
         raw.barrier_modes
+    );
+    assert!(
+        raw.wave_ops,
+        "divergent LDS blocks must emit intra-warp wave convergence"
     );
 
     let bytes = crate::dxbc::build(&[]);
@@ -2074,6 +2080,171 @@ fn divergent_multiblock_loop_and_post_abort_lds_barrier_safety() {
         .expect("dispatch widened multi-block loop");
     for t in 0..32usize {
         assert_eq!(out[0][t], 3, "multi-block loop lane {t}");
+    }
+}
+
+/// R35: When a divergent `LaneExit::Jump` loop has NO single exiting branch that
+/// dominates its latch, lowering must still fall back to `abort_block` and
+/// `post_div_abort` must still downgrade downstream `single_warp_lds_sync`
+/// barriers to `8` (+ intra-warp sync) to avoid deadlock.
+#[test]
+fn uncappable_divergent_jump_loop_still_downgrades_post_abort_lds_barrier() {
+    let mut w: Vec<u32> = vec![
+        // Block 0 (entry, idx 0..2):
+        vop2(0x1B, 1, k(3), 0), // v1 = v0 & 3
+        vop1(0x01, 2, k(0)),    // v2 = 0
+        vop2(0x1A, 3, k(2), 0), // v3 = v0 << 2
+        // Block 1 (header, idx 3..7): branches to Block 2 or directly to Block 3 (latch)
+        vop2(0x25, 2, k(1), 2), // v2 += 1
+    ];
+    w.extend(ds(0x0D, 0, 3, 2, 0)); // idx 4..5: ds_write_b32 v3, v2
+    w.extend([
+        vopc(0xC1, v(2), 1), // idx 6: v_cmp_lt_u32 vcc_lo, v2, v1
+        sopp(0x06, 2),       // idx 7: s_cbranch_vccz +2 -> idx 10 (Block 3 latch)
+        // Block 2 (inner exit branch, idx 8..9): does NOT dominate Block 3
+        vopc(0xC2, k(0), 1), // idx 8: v_cmp_eq_u32 vcc_lo, 0, v1
+        sopp(0x07, 3),       // idx 9: s_cbranch_vccnz +3 -> idx 13 (Block 4 exit)
+    ]);
+    // Block 3 (latch with LaneExit::Jump(1), idx 10..12):
+    w.extend(ds(0x36, 5, 3, 0, 0)); // idx 10..11: ds_read_b32 v5, v3
+    w.push(sopp(0x02, -10));        // idx 12: s_branch -10 -> idx 3 (Block 1 header)
+    // Block 4 (exit, idx 13..16):
+    w.extend(ds(0x36, 4, 3, 0, 0)); // idx 13..14: ds_read_b32 v4, v3
+    w.extend(store(4, 3, 0));       // idx 15..16: buffer_store_dword v4, v3
+
+    let native = native_with(&w, false, 32, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let raw = lower::lower(&parts).expect("raw lower");
+    lower::TEST_HOST_WAVE.set(was);
+    assert!(
+        !raw.barrier_modes.is_empty() && raw.barrier_modes.iter().all(|&m| m == 8),
+        "uncappable divergent Jump-latch loop must keep post-loop barrier downgraded to 8, got {:?}",
+        raw.barrier_modes
+    );
+}
+
+/// R35: Multi-warp paired Wave64 compute shaders (`waves > 1 && lds_dwords > 0`)
+/// with LDS RAW/WAR inside a wave-divergent branch (only warp 0 takes it) must
+/// synchronize via deadlock-free `barrier(80, 8)` + `dx.op.waveActiveBit.i32`
+/// (NEVER `barrier(80, 9)`, which would deadlock warp 1) and produce exact
+/// cross-lane results on hardware.
+#[test]
+fn multi_warp_paired_wave64_lds_in_wave_branch_uses_intra_warp_sync_not_bar_sync() {
+    let mut w: Vec<u32> = vec![
+        // Only console wave 0 (v0 < 64) enters the LDS block; wave 1 (v0 >= 64) skips it.
+        vopc(0xC4, k(64), 0),    // idx 0: v_cmp_gt_u32 vcc, 64, v0
+        sopp(0x06, 13),          // idx 1: s_cbranch_vccz +13 -> idx 15 (s_endpgm)
+        vop2(0x1A, 1, k(2), 0),  // idx 2: v1 = v0 << 2 (byte offset = lane * 4)
+        vop2(0x1D, 2, k(13), 0), // idx 3: v2 = v0 ^ 13
+    ];
+    w.extend(ds(0x0D, 0, 1, 2, 0)); // idx 4..5: ds_write_b32 v1, v2
+    w.extend([
+        vop2(0x1D, 3, k(1), 0), // idx 6: v3 = v0 ^ 1 (partner lane in same wave64)
+        vop2(0x1A, 3, k(2), 3), // idx 7: v3 = (v0 ^ 1) << 2
+    ]);
+    w.extend(ds(0x36, 4, 3, 0, 0)); // idx 8..9: ds_read_b32 v4, v3 (cross-lane RAW)
+    w.push(vop1(0x01, 5, k(0)));    // idx 10: v5 = 0
+    w.extend(ds(0x0D, 0, 1, 5, 0)); // idx 11..12: ds_write_b32 v1, v5 (cross-lane WAR)
+    w.extend(store(4, 1, 0));       // idx 13..14: buffer_store_dword v4, v1
+
+    let native = native_with(&w, true, 128, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let wide_all: HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| matches!(st.exits[b], crate::structure::LaneExit::Branch { .. }) && st.wave_any[b].is_some())
+        .collect();
+    let st_wide = structure::structure_wide(&p, &wide_all).expect("structure_wide");
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st_wide,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = lower::with_paired_lanes(|| lower::lower(&parts)).expect("paired lower");
+    // Entry-block `wave_base` allocates console wave IDs across all warps via one
+    // entry `barrier(80, 9)`; every LDS access inside the warp-0-only wave branch
+    // (ds_write, ds_read, ds_write) must emit only `[8, 8]` + `waveActiveBit.i32`
+    // (never `barrier(80, 9)` inside the branch, which would deadlock warp 1).
+    assert_eq!(
+        lowered.barrier_modes,
+        vec![9, 8, 8, 8, 8, 8, 8],
+        "expected 1 entry wave_base barrier(9) + 6 intra-warp LDS fences(8), got {:?}",
+        lowered.barrier_modes
+    );
+    assert!(lowered.wave_ops, "paired intra-warp LDS sync must enable wave ops");
+    #[cfg(windows)]
+    if let Some(ir_txt) = super::tests::dump_dxil(&lowered.dxil) {
+        assert_eq!(
+            ir_txt.matches("call i32 @dx.op.waveActiveBit.i32(").count(),
+            3,
+            "all 3 wave-branch LDS ops must emit dx.op.waveActiveBit.i32:\n{ir_txt}"
+        );
+        assert_eq!(
+            ir_txt.matches("call void @dx.op.barrier(i32 80, i32 9)").count(),
+            1,
+            "only entry-block wave_base may emit barrier(80, 9):\n{ir_txt}"
+        );
+    }
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit multi-warp paired CS");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    #[cfg(windows)]
+    if let Some(ir_txt) = super::tests::dump_dxil(&shader.dxil) {
+        assert_eq!(
+            ir_txt.matches("call i32 @dx.op.waveActiveBit.i32(").count(),
+            3,
+            "emitted multi-warp paired CS must include 3 intra-warp waveActiveBit.i32 syncs:\n{ir_txt}"
+        );
+        assert_eq!(
+            ir_txt.matches("call void @dx.op.barrier(i32 80, i32 9)").count(),
+            1,
+            "emitted multi-warp paired CS must emit barrier(80, 9) only in entry wave_base:\n{ir_txt}"
+        );
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(128)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        })
+        .expect("dispatch multi-warp paired CS without deadlock");
+    for t in 0..64usize {
+        assert_eq!(out[0][t], (t as u32 ^ 1) ^ 13, "warp 0 lane {t}");
+    }
+    for t in 64..128usize {
+        assert_eq!(out[0][t], 0, "warp 1 lane {t} skipped");
     }
 }
 

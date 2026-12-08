@@ -2,8 +2,8 @@
 //! translated program costs before the driver's compiler sees it.
 //!
 //! `VICTORY_SHADER_CENSUS` (any value) turns the counting on; the counts of
-//! the module a thread wrote last are read with [`take`]. The `translate`
-//! command writes them as a table (see `apps/victory/src/translate.rs`).
+//! the module a thread wrote last are read with [`take`]. The offline
+//! transcoder can emit them as a per-shader summary table.
 
 use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;

@@ -705,7 +705,10 @@ impl<'a> Lower<'a> {
         if self.s.title_lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
+        let mut a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
+        if let Some(zero_dep) = self.lds_warp_sync_zero {
+            a = self.s.m.bin(self.cur, Bin::Or, a, zero_dep);
+        }
         let limit = if lds_bounds_on() && self.s.title_lds_dwords > 0 {
             // Exempt programs may extend their title allocation before lowering,
             // but must still respect it (scratch follows this exact boundary).
@@ -883,7 +886,10 @@ impl<'a> Lower<'a> {
                 let at = self.begin_guarded(Some(first_tid));
                 let lds = self.s.lds();
                 for (dw_idx, val_const) in const_stores {
-                    let idx_v = self.s.m.i32(dw_idx);
+                    let mut idx_v = self.s.m.i32(dw_idx);
+                    if let Some(zero_dep) = self.lds_warp_sync_zero {
+                        idx_v = self.s.m.bin(self.cur, Bin::Or, idx_v, zero_dep);
+                    }
                     let p = self.s.m.element(self.cur, lds, idx_v);
                     let val_v = self.s.m.i32(val_const);
                     self.s.m.store(self.cur, p, val_v);

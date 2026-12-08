@@ -1,6 +1,6 @@
 //! Lane divergence, uniformity and LDS synchronization analysis for DXIL lowering.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Program, Reg, Value};
@@ -398,5 +398,137 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
         }
     }
     false
+}
+
+/// Computes natural loops closed by `LaneExit::Jump` back-edges that have a
+/// dominating exiting `LaneExit::Branch` inside the loop body.
+///
+/// Capping such loops at the dominating exiting branch instead of branching to
+/// `abort_block` (`ret void`) on the `LaneExit::Jump` latch keeps every lane on
+/// the normal loop-exit path so downstream `s_barrier` and
+/// `single_warp_lds_sync` group barriers do not need to be downgraded to
+/// fence-only barriers.
+///
+/// Returns `(capped_jump_headers, loop_exit_caps)` where `loop_exit_caps` maps
+/// each exiting branch block `E` to `Vec<(header_H, exit_target)>`.
+pub(super) fn find_capped_jump_loops(
+    p: &Program,
+    st: &Structured,
+    order: &[usize],
+    rpo: &[usize],
+    is_live: impl Fn(usize) -> bool,
+) -> (HashSet<usize>, HashMap<usize, Vec<(usize, usize)>>) {
+    let n = p.blocks.len().min(st.exits.len());
+    let mut capped_headers = HashSet::new();
+    let mut exit_caps: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    if n == 0 || order.is_empty() {
+        return (capped_headers, exit_caps);
+    }
+    let idom = crate::ir::idoms(&p.blocks, order, rpo);
+    let dominates = |a: usize, mut b: usize| -> bool {
+        if a >= n || b >= n || idom[a] == usize::MAX || idom[b] == usize::MAX {
+            return false;
+        }
+        while b != a {
+            let next = idom[b];
+            if next == b || next == usize::MAX {
+                return false;
+            }
+            b = next;
+        }
+        true
+    };
+    let is_back = |from: usize, to: usize| -> bool {
+        from < n && to < n && rpo[from] != usize::MAX && rpo[to] <= rpo[from]
+    };
+
+    for &h in order {
+        if h >= n || !is_live(h) || idom[h] == usize::MAX {
+            continue;
+        }
+        let all_latches: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| is_back(q, h))
+            .collect();
+        if all_latches.is_empty() {
+            continue;
+        }
+        // Require every back-edge predecessor to be live and dominated by H
+        // (reducible natural loop with no RayQuery-lifted back-edge).
+        if all_latches.iter().any(|&q| !is_live(q) || !dominates(h, q)) {
+            continue;
+        }
+        let jump_latches: Vec<usize> = all_latches
+            .iter()
+            .copied()
+            .filter(|&q| matches!(st.exits[q], LaneExit::Jump(t) if t == h))
+            .collect();
+        if jump_latches.is_empty() {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = all_latches;
+        let mut reducible = true;
+        while let Some(cur) = stack.pop() {
+            if cur >= n || body[cur] {
+                continue;
+            }
+            if !dominates(h, cur) {
+                reducible = false;
+                break;
+            }
+            body[cur] = true;
+            for &pred in &p.blocks[cur].preds {
+                if pred < n && !body[pred] && rpo[pred] != usize::MAX {
+                    stack.push(pred);
+                }
+            }
+        }
+        if !reducible {
+            continue;
+        }
+        // Choose the earliest RPO block in body(H) (typically H itself) whose
+        // conditional exit dominates every Jump latch and leaves body(H) on a
+        // forward edge without conflicting with an existing back-edge cap.
+        let chosen = order.iter().copied().find(|&e| {
+            if e >= n || !body[e] || !is_live(e) {
+                return false;
+            }
+            if !jump_latches.iter().all(|&l| dominates(e, l)) {
+                return false;
+            }
+            let LaneExit::Branch {
+                taken, not_taken, ..
+            } = st.exits[e]
+            else {
+                return false;
+            };
+            if is_back(e, taken) || is_back(e, not_taken) {
+                return false;
+            }
+            let t_in = taken < n && body[taken];
+            let f_in = not_taken < n && body[not_taken];
+            t_in != f_in
+        });
+        if let Some(e) = chosen {
+            let LaneExit::Branch {
+                taken, not_taken, ..
+            } = st.exits[e]
+            else {
+                unreachable!()
+            };
+            let exit_target = if taken < n && body[taken] {
+                not_taken
+            } else {
+                taken
+            };
+            capped_headers.insert(h);
+            exit_caps.entry(e).or_default().push((h, exit_target));
+        }
+    }
+    (capped_headers, exit_caps)
 }
 

@@ -11,7 +11,7 @@ Standalone offline tool that translates local Xbox Series X|S shader containers 
 ## Wave32 correctness backports
 
 The bundled translator retains the existing PCSH v2/v3 runtime ABI. It includes
-selected correctness changes from `victory-fork` at `597e8fa`: a group-counter
+selected Wave32 correctness improvements: a group-counter
 thread-ID allocation path for multi-wave native Wave32 compute groups (disable
 for A/B with `VICTORY_THREAD_TICKET=0`) and the exact-digest water tile slot
 rewrite (`VICTORY_WATER_TILE_SLOTS=0` disables it). The paired Wave64 path and

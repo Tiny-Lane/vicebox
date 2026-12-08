@@ -2590,7 +2590,7 @@ fn typed_non_d16_table_store_preserves_integer_bits() {
 }
 
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0` with `idxen` or `offen` and an immediate
-/// byte offset (soffset: the constant 0). (victory-dev D1)
+/// byte offset (soffset: the constant 0).
 const fn mubuf_at(op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool, offen: bool, offset: u32) -> [u32; 2] {
     [
         0x38 << 26 | (op as u32) << 18 | (idxen as u32) << 13 | (offen as u32) << 12 | (offset & 0xFFF),

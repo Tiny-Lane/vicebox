@@ -458,7 +458,16 @@ fn permlane_rows_and_inactive_sources() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
-    for (backend, warp) in [("hardware", false), ("WARP", true)] {
+    // WARP miscompiles dynamic `WaveReadLaneAt` across 8-lane sub-waves (see
+    // `wave32_warp_reports_width_and_supports_dynamic_lane_reads` above); run
+    // hardware by default and include WARP only when explicitly requested via
+    // `VICTORY_WARP=1`.
+    let backends: &[(&str, bool)] = if std::env::var_os("VICTORY_WARP").is_some_and(|v| v == "1") {
+        &[("hardware", false), ("WARP", true)]
+    } else {
+        &[("hardware", false)]
+    };
+    for &(backend, warp) in backends {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {backend}; skipped");
             continue;
