@@ -22,8 +22,6 @@ void __cdecl InstallTitleFpsUnlockHook(
     HMODULE mainExe,
     const BoxPcXsXMemHostApiV1* host) noexcept;
 void ShutdownTitleFpsUnlockHook() noexcept;
-void InstallTitlePackClwbHooks(HMODULE mainExe, const BoxPcXsXMemHostApiV1* host) noexcept;
-int __cdecl TakeTitlePackClwbWriteback(uint64_t titleAddress, size_t bytes, void* destination) noexcept;
 
 const BoxPcXsFfxTitleHooksV1* GetTitleFfxHooksV1() noexcept;
 int __cdecl QueryTitleStreamingPageGlobals(
