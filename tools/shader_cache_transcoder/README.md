@@ -151,4 +151,4 @@ Identical through step 6 (`u8 dxil[dxilByteSize]`), followed by:
 8. `tableSpanCount` table span entries (8 B each, strictly ascending by `slot`)
 9. `halfViewCount` half-view place entries (8 B each: `u8 rootSlot, u8 0, u16 0, u32 dwordOffset`, strictly ascending by `(rootSlot, dwordOffset)`)
 
-The runtime can still read v1 records, which end at the DXIL payload.
+`PCSHPK01` pack headers remain version 1, while the runtime strictly requires `PCSH` record versions v2-v4 (v1 records are rejected).
