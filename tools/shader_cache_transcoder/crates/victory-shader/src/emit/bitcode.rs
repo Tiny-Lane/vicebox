@@ -250,6 +250,23 @@ pub(crate) fn merge_table_origin(entries: &mut Vec<(u8, u8)>, slot: u8, flags: u
 }
 
 impl Module {
+    #[cfg(test)]
+    pub(crate) fn barrier_modes(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(fid, ref args) = self.insts[id as usize].op
+                    && self.funcs[fid as usize].name == "dx.op.barrier"
+                    && let Some(&V::Const(ci)) = args.get(1)
+                    && let Const::Int(mode) = self.consts[ci as usize].1
+                {
+                    out.push(mode as u32);
+                }
+            }
+        }
+        out
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

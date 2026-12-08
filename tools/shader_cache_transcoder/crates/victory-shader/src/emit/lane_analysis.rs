@@ -25,7 +25,7 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
-fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -70,11 +70,13 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         if whole_wave || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a whole-wave or uniform branch: every lane of the console wave agrees
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // Blocks reachable from the lane branch that do not strictly post-dominate it.
+        // Do not stop at `b == d`: `pdom[d]` reflexively contains `d`, so stopping there
+        // would hide divergent loop latches/exits (`d -> ... -> d`) from `all_lane_blocks`.
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || (b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1) {
                 continue;
             }
             seen[b] = true;

@@ -11,14 +11,15 @@
 //! `space 1`). Any unproven loop or consumer fails closed cleanly to the
 //! software node-test fallback in `intersect.rs`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::super::bitcode::{Attr, Bin, Term, V, pred};
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, flags, rq_op};
 use super::{Lower, Parts, Stop, Val, unsupported};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::native::RootType;
 use crate::resource::{Resources, Site};
 use crate::structure::{Atom, Bool, Bools, LaneExit};
@@ -89,6 +90,8 @@ const RAY_FLAG_FORCE_NON_OPAQUE: u32 = 0x02;
 const RAY_FLAG_ACCEPT_FIRST_HIT: u32 = 0x04;
 const RAY_FLAG_CULL_BACK: u32 = 0x10;
 const RAY_FLAG_CULL_FRONT: u32 = 0x20;
+const RAY_FLAG_CULL_OPAQUE: u32 = 0x40;
+const RAY_FLAG_CULL_NON_OPAQUE: u32 = 0x80;
 
 /// A ray operand: either a 32-bit constant bit-pattern or an IR value dominating
 /// the lifted loop header.
@@ -337,7 +340,7 @@ enum Def {
 }
 
 /// Where an SSA value is used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Use {
     Phi(usize, usize, usize),
     Inst(usize, usize),
@@ -750,9 +753,12 @@ fn edge_conditions(
     conds
 }
 
-/// Precomputed loop membership per block (each entry lists indices of natural loops containing `b`).
+/// Precomputed loop membership per block (each entry lists indices of natural loops containing `b`),
+/// plus lazy per-`Bool` support/loop caches so BDD support is traversed at most once per `Bool`.
 struct LoopIndex {
     block_loops: Vec<Vec<u16>>,
+    support_cache: RefCell<HashMap<Bool, Vec<Atom>>>,
+    bool_loops_cache: RefCell<HashMap<Bool, Option<Vec<u16>>>>,
 }
 
 impl LoopIndex {
@@ -767,17 +773,47 @@ impl LoopIndex {
                 }
             }
         }
-        Self { block_loops }
+        Self {
+            block_loops,
+            support_cache: RefCell::new(HashMap::new()),
+            bool_loops_cache: RefCell::new(HashMap::new()),
+        }
     }
 
-    #[inline]
-    fn share_loop(&self, a: usize, b: usize) -> bool {
-        let la = &self.block_loops[a];
-        let lb = &self.block_loops[b];
-        if la.is_empty() || lb.is_empty() {
-            return false;
+    fn bool_support(&self, st: &crate::structure::Structured, bv: Bool) -> Vec<Atom> {
+        let mut cache = self.support_cache.borrow_mut();
+        cache.entry(bv).or_insert_with(|| st.bools.support(bv)).clone()
+    }
+
+    /// Returns `Some(loops)` listing all natural loops defining any atom of `bv`, or `None` if
+    /// an atom has no `def_block` (e.g. an input or untracked value).
+    fn bool_immutable_at(&self, st: &crate::structure::Structured, du: &DefUse, bv: Bool, target_blk: usize) -> bool {
+        let target_loops = &self.block_loops[target_blk];
+        if target_loops.is_empty() || bv == Bool::TRUE || bv == Bool::FALSE {
+            return true;
         }
-        la.iter().any(|x| lb.contains(x))
+        let mut bl_cache = self.bool_loops_cache.borrow_mut();
+        let entry = bl_cache.entry(bv).or_insert_with(|| {
+            let atoms = self.bool_support(st, bv);
+            let mut lps: Vec<u16> = Vec::new();
+            for atom in atoms {
+                let v = match atom {
+                    Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => v,
+                    Atom::Constant(_) => continue,
+                };
+                let db = du.def_block(v)?;
+                for &l in &self.block_loops[db] {
+                    if !lps.contains(&l) {
+                        lps.push(l);
+                    }
+                }
+            }
+            Some(lps)
+        });
+        match entry {
+            Some(lps) => !target_loops.iter().any(|l| lps.contains(l)),
+            None => false,
+        }
     }
 }
 
@@ -795,27 +831,54 @@ fn conds_immutable_at(
         return true;
     }
     for &(bv, _) in conds {
-        if bv == crate::structure::Bool::TRUE || bv == crate::structure::Bool::FALSE {
-            continue;
-        }
-        for atom in st.bools.support(bv) {
-            let v = match atom {
-                crate::structure::Atom::Lane(v)
-                | crate::structure::Atom::Uniform(v)
-                | crate::structure::Atom::Phi(v)
-                | crate::structure::Atom::Quad(v)
-                | crate::structure::Atom::Opaque(v) => v,
-                crate::structure::Atom::Constant(_) => continue,
-            };
-            let Some(db) = du.def_block(v) else {
-                return false;
-            };
-            if loop_idx.share_loop(target_blk, db) {
-                return false;
-            }
+        if !loop_idx.bool_immutable_at(st, du, bv, target_blk) {
+            return false;
         }
     }
     true
+}
+
+/// Returns true iff every non-constant SSA atom of `bv` is defined at or before `src_blk`
+/// in RPO (`rpo[db] <= rpo[src_blk] <= rpo[dst_blk]`) and cannot be re-executed by re-entering
+/// a loop containing `db` between `src_blk` and `dst_blk`. Sound for forward-only paths
+/// (where every back-edge resets `DemandCtx` to `TOP`), including atoms defined in completed
+/// earlier inner loops or non-dominating predecessor branches.
+fn bool_valid_forward(
+    st: &crate::structure::Structured,
+    cfg: &Cfg,
+    du: &DefUse,
+    loop_idx: &LoopIndex,
+    bv: crate::structure::Bool,
+    src_blk: usize,
+    dst_blk: usize,
+) -> bool {
+    if bv == crate::structure::Bool::TRUE || bv == crate::structure::Bool::FALSE {
+        return true;
+    }
+    if cfg.rpo[src_blk] > cfg.rpo[dst_blk] {
+        return false;
+    }
+    loop_idx.bool_support(st, bv).into_iter().all(|atom| {
+        let av = match atom {
+            crate::structure::Atom::Lane(v)
+            | crate::structure::Atom::Uniform(v)
+            | crate::structure::Atom::Phi(v)
+            | crate::structure::Atom::Quad(v)
+            | crate::structure::Atom::Opaque(v) => v,
+            crate::structure::Atom::Constant(_) => return true,
+        };
+        match du.def.get(&av).copied() {
+            Some(Def::Input(_)) => true,
+            Some(Def::Phi(db, _) | Def::Inst(db, _, _)) => {
+                cfg.rpo[db] <= cfg.rpo[src_blk]
+                    && loop_idx.block_loops[db].iter().all(|l| {
+                        !loop_idx.block_loops[dst_blk].contains(l)
+                            || loop_idx.block_loops[src_blk].contains(l)
+                    })
+            }
+            None => false,
+        }
+    })
 }
 
 /// Demand context for backward BDD-precise liveness in `live_outs_of_region`.
@@ -824,8 +887,7 @@ struct DemandCtx {
     blk: usize,
     reach: crate::structure::Bool,
     guard: Option<crate::structure::Bool>,
-    neg0: Option<crate::structure::Bool>,
-    neg1: Option<crate::structure::Bool>,
+    negs: [Option<crate::structure::Bool>; 12],
 }
 
 impl DemandCtx {
@@ -833,37 +895,256 @@ impl DemandCtx {
         blk: usize::MAX,
         reach: crate::structure::Bool::TRUE,
         guard: None,
-        neg0: None,
-        neg1: None,
+        negs: [None; 12],
     };
 
-    fn with_neg(self, ng: crate::structure::Bool) -> Self {
-        if self.neg0 == Some(ng) || self.neg1 == Some(ng) {
-            return self;
-        }
-        if self.neg0.is_none() {
-            Self { neg0: Some(ng), ..self }
-        } else if self.neg1.is_none() {
-            Self { neg1: Some(ng), ..self }
-        } else {
-            self
+    fn at(
+        blk: usize,
+        reach: crate::structure::Bool,
+        guard: Option<crate::structure::Bool>,
+    ) -> Self {
+        Self {
+            blk,
+            reach,
+            guard,
+            negs: [None; 12],
         }
     }
 
-    fn push_terms(&self, out: &mut Vec<(crate::structure::Bool, bool)>) {
+    fn with_neg(mut self, ng: crate::structure::Bool) -> Self {
+        let mut len = 0;
+        while len < self.negs.len() && self.negs[len].is_some() {
+            if self.negs[len] == Some(ng) {
+                return self;
+            }
+            len += 1;
+        }
+        if len < self.negs.len() {
+            self.negs[len] = Some(ng);
+            self.negs[..=len].sort_unstable();
+        } else if let Some(last) = self.negs[self.negs.len() - 1]
+            && ng < last
+        {
+            let last_idx = self.negs.len() - 1;
+            self.negs[last_idx] = Some(ng);
+            self.negs.sort_unstable();
+        }
+        self
+    }
+
+    /// Fast bounded BDD feasibility check for `self /\ extra`:
+    /// runs ONE `meet_fast_with_negs` call (`budget = 2048`, O(1) on `B && !B`,
+    /// `len <= 1`, and repeated top-level queries across all VGPR PHIs in a block),
+    /// falling back to `base` / single-neg checks ONLY when full conjunction exhausts budget.
+    fn meet_with(
+        &self,
+        bools: &crate::structure::Bools,
+        extra: &[(crate::structure::Bool, bool)],
+        meets: &mut crate::structure::FastMeets,
+    ) -> bool {
+        let mut base = Vec::with_capacity(extra.len() + 2);
+        base.extend_from_slice(extra);
         if self.reach != crate::structure::Bool::TRUE {
-            out.push((self.reach, true));
+            base.push((self.reach, true));
         }
         if let Some(g) = self.guard {
-            out.push((g, true));
+            base.push((g, true));
         }
-        if let Some(n0) = self.neg0 {
-            out.push((n0, false));
+        let mut negs_buf = [crate::structure::Bool::FALSE; 12];
+        let mut neg_len = 0usize;
+        for ng in self.negs.into_iter().flatten() {
+            negs_buf[neg_len] = ng;
+            neg_len += 1;
         }
-        if let Some(n1) = self.neg1 {
-            out.push((n1, false));
+        bools.meet_fast_with_negs(&base, &negs_buf[..neg_len], 2048, meets)
+    }
+
+    /// Returns true iff `self` is a mathematical superset of `other` (every lane in
+    /// `other` is also in `self`, preventing exponential `2^k` `negs`-subset blowup).
+    fn subsumes(&self, other: &Self) -> bool {
+        if *self == Self::TOP {
+            return true;
+        }
+        self.blk == other.blk
+            && (self.reach == crate::structure::Bool::TRUE || self.reach == other.reach)
+            && (self.guard.is_none() || self.guard == other.guard)
+            && self
+                .negs
+                .iter()
+                .flatten()
+                .all(|n| other.negs.iter().flatten().any(|o| o == n))
+    }
+}
+
+/// Returns valid header-active lane masks (`hc`) for `region` whose SSA atoms are
+/// defined outside `region` at or before `header` in RPO (immutable throughout `region`).
+fn region_header_active_masks(
+    p: &Program,
+    st: &crate::structure::Structured,
+    cfg: &Cfg,
+    du: &DefUse,
+    header: usize,
+    entry_pred: usize,
+    region: &HashSet<usize>,
+) -> Vec<crate::structure::Bool> {
+    let mut header_active: Vec<crate::structure::Bool> = Vec::with_capacity(3);
+    if st.reach[header] != crate::structure::Bool::TRUE {
+        header_active.push(st.reach[header]);
+    }
+    if let Some(exec_phi) = p.blocks[header]
+        .phis
+        .iter()
+        .find(|ph| matches!(ph.reg, Reg::S(c) if c == EXEC || c == EXEC + 1))
+        && let Some(epos) = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred)
+    {
+        if let Some(&entry_mask) = st.masks.get(&exec_phi.args[epos])
+            && entry_mask != crate::structure::Bool::TRUE
+            && entry_mask != crate::structure::Bool::FALSE
+            && !header_active.contains(&entry_mask)
+        {
+            header_active.push(entry_mask);
+        }
+        if let Some(mask_args) = st.phi_masks.get(&exec_phi.value) {
+            let em = mask_args[epos];
+            if em != crate::structure::Bool::TRUE && !header_active.contains(&em) {
+                header_active.push(em);
+            }
         }
     }
+    header_active.retain(|&hc| {
+        st.bools.support(hc).into_iter().all(|atom| {
+            let av = match atom {
+                crate::structure::Atom::Lane(v)
+                | crate::structure::Atom::Uniform(v)
+                | crate::structure::Atom::Phi(v)
+                | crate::structure::Atom::Quad(v)
+                | crate::structure::Atom::Opaque(v) => v,
+                crate::structure::Atom::Constant(_) => return true,
+            };
+            match du.def.get(&av).copied() {
+                Some(Def::Input(_)) => true,
+                Some(Def::Phi(db, _) | Def::Inst(db, _, _)) => {
+                    !region.contains(&db) && cfg.rpo[db] <= cfg.rpo[header]
+                }
+                None => false,
+            }
+        })
+    });
+    header_active
+}
+
+/// Proves via greatest-fixpoint induction over lane-mask `Atom::Phi`s inside `region`
+/// that NO instruction inside `region` can ever write `reg` on any inactive (`!hc`) lane.
+#[allow(clippy::too_many_arguments)]
+fn region_reg_untouched_when_inactive(
+    p: &Program,
+    st: &crate::structure::Structured,
+    meets: &mut crate::structure::FastMeets,
+    region: &HashSet<usize>,
+    hc: crate::structure::Bool,
+    reg: Reg,
+    proven_sub_hc_cache: &mut HashMap<
+        crate::structure::Bool,
+        HashMap<Value, crate::structure::Bool>,
+    >,
+    reg_untouched_cache: &mut HashMap<(crate::structure::Bool, Reg), bool>,
+) -> bool {
+    *reg_untouched_cache.entry((hc, reg)).or_insert_with(|| {
+        let proven_sub_hc = proven_sub_hc_cache.entry(hc).or_insert_with(|| {
+            // Greatest fixpoint over lane-mask `Atom::Phi`s inside `region`:
+            // keep every phi whose incoming edges `(q -> rb)` satisfy
+            // `(!hc && /\_{p in cand} !p_b && edge(q -> rb) && phi_mask) == UNSAT`.
+            // By strong induction on dynamic steps inside `region`, `!hc => !ep_b`
+            // holds for every surviving phi, while EXEC widenings (`s_mov exec, -1`)
+            // or exit-merge EXEC restores fail closed and are removed.
+            let mut cand_phis: Vec<(usize, Value, crate::structure::Bool)> = Vec::new();
+            for &rb in region {
+                for phi in &p.blocks[rb].phis {
+                    if st.phi_masks.contains_key(&phi.value)
+                        && let Some(&ep_b) = st.masks.get(&phi.value)
+                        && ep_b != crate::structure::Bool::TRUE
+                        && ep_b != crate::structure::Bool::FALSE
+                    {
+                        cand_phis.push((rb, phi.value, ep_b));
+                    }
+                }
+            }
+            loop {
+                let cand_map: HashMap<Value, crate::structure::Bool> =
+                    cand_phis.iter().map(|&(_, pv, pb)| (pv, pb)).collect();
+                let prev_len = cand_phis.len();
+                cand_phis.retain(|&(rb, pv, _)| {
+                    let Some(edge_masks) = st.phi_masks.get(&pv) else {
+                        return false;
+                    };
+                    let preds = &p.blocks[rb].preds;
+                    if edge_masks.len() != preds.len() {
+                        return false;
+                    }
+                    preds.iter().enumerate().all(|(pi, &q)| {
+                        let em = edge_masks[pi];
+                        let mut terms = edge_conditions(st, q, rb);
+                        if em != crate::structure::Bool::TRUE {
+                            terms.push((em, true));
+                        }
+                        let mut extra_negs: Vec<crate::structure::Bool> = Vec::new();
+                        for &(tb, _) in &terms {
+                            for atom in st.bools.support(tb) {
+                                if let crate::structure::Atom::Phi(av) = atom
+                                    && let Some(&pb) = cand_map.get(&av)
+                                    && !extra_negs.contains(&pb)
+                                {
+                                    extra_negs.push(pb);
+                                }
+                            }
+                        }
+                        terms.push((hc, false));
+                        for pb in extra_negs {
+                            terms.push((pb, false));
+                        }
+                        !st.bools.meet_fast(&terms, 4096, meets)
+                    })
+                });
+                if cand_phis.len() == prev_len {
+                    break;
+                }
+            }
+            cand_phis.into_iter().map(|(_, pv, pb)| (pv, pb)).collect()
+        });
+        for &rb in region {
+            for (ii, inst) in p.blocks[rb].insts.iter().enumerate() {
+                if !inst.writes.iter().any(|&(wr, _)| wr == reg) {
+                    continue;
+                }
+                let mut terms = Vec::with_capacity(6);
+                if st.reach[rb] != crate::structure::Bool::TRUE {
+                    terms.push((st.reach[rb], true));
+                }
+                if let Some(gd) = st.guards[rb][ii] {
+                    terms.push((gd, true));
+                }
+                let mut extra_negs: Vec<crate::structure::Bool> = Vec::new();
+                for &(tb, _) in &terms {
+                    for atom in st.bools.support(tb) {
+                        if let crate::structure::Atom::Phi(av) = atom
+                            && let Some(&pb) = proven_sub_hc.get(&av)
+                            && !extra_negs.contains(&pb)
+                        {
+                            extra_negs.push(pb);
+                        }
+                    }
+                }
+                terms.push((hc, false));
+                for pb in extra_negs {
+                    terms.push((pb, false));
+                }
+                if st.bools.meet_fast(&terms, 4096, meets) {
+                    return false;
+                }
+            }
+        }
+        true
+    })
 }
 
 /// Computes SSA values defined in `region` that are genuinely needed outside
@@ -871,7 +1152,7 @@ impl DemandCtx {
 /// non-tied-dst operand outside `region`, OR explicitly listed in `extra_roots`).
 ///
 /// Uses a forward cone-of-influence filter from `region` plus demand-context-sensitive
-/// BDD feasibility (`st.bools.meet_seen`) to prove when a guarded VGPR write's `old`
+/// BDD feasibility (`st.bools.meet_fast`) to prove when a guarded VGPR write's `old`
 /// value is mathematically unobservable and when an incoming phi edge is infeasible
 /// for every lane that actually consumes the phi.
 #[allow(clippy::too_many_arguments)]
@@ -883,13 +1164,18 @@ fn live_outs_of_region(
     loop_idx: &LoopIndex,
     du: &DefUse,
     phi_mask_users: &HashMap<Value, Vec<Value>>,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     header: usize,
     entry_pred: usize,
     region: &HashSet<usize>,
     other_ignored: &HashSet<usize>,
-    extra_roots: &[Value],
-) -> (Vec<(Value, Reg)>, Vec<(Value, Reg)>, HashSet<Value>) {
+    extra_roots: &[(Value, DemandCtx)],
+) -> (
+    Vec<(Value, Reg)>,
+    Vec<(Value, Reg)>,
+    HashSet<Value>,
+    HashMap<Value, Vec<DemandCtx>>,
+) {
     // Forward cone of influence from all SSA values defined in `region`.
     // Any value outside `cone` has zero directed def-use or phi-mask path back to `region`,
     // so skipping it in backward propagation is 100% exact and avoids O(|IR|) blowup on
@@ -941,7 +1227,7 @@ fn live_outs_of_region(
         }
     }
 
-    const MAX_CTX_PER_VAL: usize = 4;
+    const MAX_CTX_PER_VAL: usize = 32;
     let mut real_live: HashSet<Value> = HashSet::new();
     let mut seen_ctx: HashMap<Value, Vec<DemandCtx>> = HashMap::new();
     let mut work: Vec<(Value, DemandCtx)> = Vec::new();
@@ -957,9 +1243,10 @@ fn live_outs_of_region(
         }
         real_live.insert(v);
         let entry = seen_ctx.entry(v).or_default();
-        if entry.contains(&DemandCtx::TOP) || entry.contains(&ctx) {
+        if entry.iter().any(|e| e.subsumes(&ctx)) {
             return;
         }
+        entry.retain(|e| !ctx.subsumes(e));
         if entry.len() >= MAX_CTX_PER_VAL {
             entry.clear();
             entry.push(DemandCtx::TOP);
@@ -970,8 +1257,8 @@ fn live_outs_of_region(
         }
     };
 
-    for &r in extra_roots {
-        push(r, DemandCtx::TOP, &cone, &mut real_live, &mut seen_ctx, &mut work);
+    for &(r, r_ctx) in extra_roots {
+        push(r, r_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
     }
     let is_effect = |inst: &crate::ir::Inst| {
         let n = inst.name();
@@ -1010,25 +1297,13 @@ fn live_outs_of_region(
         if region.contains(&b) || other_ignored.contains(&b) {
             continue;
         }
-        let b_ctx = DemandCtx {
-            blk: b,
-            reach: st.reach[b],
-            guard: None,
-            neg0: None,
-            neg1: None,
-        };
+        let b_ctx = DemandCtx::at(b, st.reach[b], None);
         if let crate::structure::LaneExit::Branch { when, .. } = st.exits[b] {
             push_bool(when, b_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
         }
         for (ii, inst) in blk.insts.iter().enumerate() {
             if is_effect(inst) {
-                let i_ctx = DemandCtx {
-                    blk: b,
-                    reach: st.reach[b],
-                    guard: st.guards[b][ii],
-                    neg0: None,
-                    neg1: None,
-                };
+                let i_ctx = DemandCtx::at(b, st.reach[b], st.guards[b][ii]);
                 for v in real_src_reads(p, inst) {
                     push(v, i_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
                 }
@@ -1041,18 +1316,25 @@ fn live_outs_of_region(
         }
     }
 
+    const MAX_WORK_POPS: usize = 131_072;
+    const MAX_REGION_SPLITS: usize = 1 << 21;
+    let start_splits = meets.total_splits();
+    let mut work_pops: usize = 0;
     let mut tied_seeds: Vec<Value> = Vec::new();
     while let Some((v, ctx)) = work.pop() {
+        work_pops += 1;
+        if work_pops > MAX_WORK_POPS || meets.total_splits().saturating_sub(start_splits) > MAX_REGION_SPLITS {
+            for &cv in &cone {
+                real_live.insert(cv);
+                seen_ctx.insert(cv, vec![DemandCtx::TOP]);
+            }
+            work.clear();
+            break;
+        }
         if let Some(args) = st.phi_masks.get(&v) {
             if let Some(Def::Phi(b, _)) = du.def.get(&v).copied() {
                 if !region.contains(&b) && !other_ignored.contains(&b) {
-                    let b_ctx = DemandCtx {
-                        blk: b,
-                        reach: st.reach[b],
-                        guard: None,
-                        neg0: None,
-                        neg1: None,
-                    };
+                    let b_ctx = DemandCtx::at(b, st.reach[b], None);
                     for &arg in args {
                         push_bool(arg, b_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
                     }
@@ -1076,57 +1358,414 @@ fn live_outs_of_region(
                     }
                     let pred = blk.preds[pred_idx];
                     let is_forward = cfg.rpo[pred] < cfg.rpo[b];
-                    if dom_ctx && is_forward {
-                        let edge = edge_conditions(st, pred, b);
-                        if !edge.is_empty() && conds_immutable_at(st, du, loop_idx, b, &edge) {
-                            let mut terms = edge;
-                            ctx.push_terms(&mut terms);
-                            if !st.bools.meet_seen(&terms, meets) {
-                                tied_seeds.push(arg);
-                                continue;
+                    let pred_widened_in_emit = st.reach[pred] != crate::structure::Bool::TRUE
+                        && (emit_st.reach[pred] == crate::structure::Bool::TRUE
+                            || emit_st.guards[pred]
+                                .iter()
+                                .enumerate()
+                                .any(|(gi, g)| g.is_some() && st.guards[pred][gi].is_none()));
+                    let make_widened_ctx = |c: DemandCtx, pr: crate::structure::Bool| -> DemandCtx {
+                        if pr != crate::structure::Bool::TRUE
+                            && bool_valid_forward(st, cfg, du, loop_idx, pr, pred, c.blk)
+                        {
+                            c.with_neg(pr)
+                        } else if pr != crate::structure::Bool::TRUE
+                            && bool_valid_forward(st, cfg, du, loop_idx, pr, pred, pred)
+                        {
+                            DemandCtx::at(pred, crate::structure::Bool::TRUE, None).with_neg(pr)
+                        } else {
+                            c
+                        }
+                    };
+                    // On `s_cbranch_execz` `taken` (`waveAllTrue(!em)`) and `s_cbranch_execnz`
+                    // `not_taken` (`!waveAnyTrue(em)`), EVERY lane in the wave (active + inactive,
+                    // even when `src` is in `emit_st.wide`) satisfies `!em` on `src -> dst`.
+                    let exec_neg_on_edge = |src: usize, dst: usize| -> Option<(usize, crate::structure::Bool)> {
+                        let crate::structure::LaneExit::Branch {
+                            taken, not_taken, ..
+                        } = st.exits[src]
+                        else {
+                            return None;
+                        };
+                        if taken == not_taken {
+                            return None;
+                        }
+                        let last_inst = p.blocks[src].insts.last()?;
+                        if !matches!(
+                            (last_inst.name(), dst == taken, dst == not_taken),
+                            ("s_cbranch_execz", true, _) | ("s_cbranch_execnz", _, true)
+                        ) {
+                            return None;
+                        }
+                        let em = last_inst
+                            .read(Reg::S(EXEC))
+                            .and_then(|ev| st.masks.get(&ev).copied())
+                            .filter(|&m| {
+                                m != crate::structure::Bool::TRUE
+                                    && m != crate::structure::Bool::FALSE
+                            })?;
+                        Some((src, em))
+                    };
+                    let exec_branch_neg: Option<(usize, crate::structure::Bool)> = if is_forward {
+                        exec_neg_on_edge(pred, b).or_else(|| {
+                            if p.blocks[pred].preds.len() == 1 {
+                                let q = p.blocks[pred].preds[0];
+                                if cfg.rpo[q] < cfg.rpo[pred]
+                                    && !region.contains(&q)
+                                    && !other_ignored.contains(&q)
+                                    && loop_idx.block_loops[q] == loop_idx.block_loops[pred]
+                                {
+                                    return exec_neg_on_edge(q, pred);
+                                }
                             }
-                        }
-                        if is_const_phi_arm_contradicted(p, cfg, du, b, pred_idx, ctx.blk) {
-                            tied_seeds.push(arg);
-                            continue;
-                        }
+                            None
+                        })
+                    } else {
+                        None
+                    };
+                    // Prune immediately whenever the universal wave-wide zero-EXEC edge
+                    // (`!em` for 100% of lanes) contradicts `ctx`.
+                    if let Some((esrc, em)) = exec_branch_neg
+                        && ctx.blk != usize::MAX
+                        && bool_valid_forward(st, cfg, du, loop_idx, em, esrc, ctx.blk)
+                        && !ctx.meet_with(&st.bools, &[(em, false)], meets)
+                    {
+                        tied_seeds.push(arg);
+                        continue;
                     }
-                    // Exact RDNA2 `if/else` flip pruning for `pred -> merge`.
-                    if let Some((if_pred, then_pred, merge)) = else_flip_info(p, pred)
+                    // Exact RDNA2 `if/else` flip handling for `pred -> merge` MUST run before
+                    // `pred_widened_in_emit` pushes `arg` (`pred`'s PHI) onto `work` and
+                    // bypasses it. Because `pred` executes `s_andn2 exec, saved_exec, exec`
+                    // followed by `s_cbranch_execz merge`, ZERO lanes active at `if_pred`
+                    // (`pr_if == true`) can ever traverse `if_pred -> pred -> merge` (even
+                    // when `pred` is wide): only `!pr_if` lanes can when `if_pred` is widened.
+                    if is_forward
+                        && let Some((if_pred, then_pred, merge)) = else_flip_info(p, pred)
                         && merge == b
                         && let Some(Def::Phi(epb, epi)) = du.def.get(&arg).copied()
                         && epb == pred
                     {
                         let pblk = &p.blocks[pred];
-                        let child_ctx = DemandCtx {
-                            blk: then_pred,
-                            reach: st.reach[then_pred],
-                            guard: None,
-                            neg0: None,
-                            neg1: None,
+                        let then_widened = st.reach[then_pred] != crate::structure::Bool::TRUE
+                            && (emit_st.reach[then_pred] == crate::structure::Bool::TRUE
+                                || emit_st.guards[then_pred]
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(gi, g)| g.is_some() && st.guards[then_pred][gi].is_none()));
+                        let then_contra = ctx.blk != usize::MAX
+                            && cfg.rpo[then_pred] <= cfg.rpo[ctx.blk]
+                            && st.reach[then_pred] != crate::structure::Bool::TRUE
+                            && bool_valid_forward(
+                                st,
+                                cfg,
+                                du,
+                                loop_idx,
+                                st.reach[then_pred],
+                                then_pred,
+                                ctx.blk,
+                            )
+                            && !ctx.meet_with(&st.bools, &[(st.reach[then_pred], true)], meets);
+                        let then_pruned = !then_widened && then_contra;
+                        let mut then_ctx = if ctx.blk != usize::MAX
+                            && cfg.rpo[then_pred] <= cfg.rpo[ctx.blk]
+                            && (then_widened
+                                || ctx.reach != crate::structure::Bool::TRUE
+                                || ctx.guard.is_some()
+                                || ctx.negs[0].is_some())
+                        {
+                            if then_widened && then_contra {
+                                ctx.with_neg(st.reach[then_pred])
+                            } else if !then_widened
+                                && ctx.guard.is_none()
+                                && st.reach[then_pred] != crate::structure::Bool::TRUE
+                                && bool_valid_forward(
+                                    st,
+                                    cfg,
+                                    du,
+                                    loop_idx,
+                                    st.reach[then_pred],
+                                    then_pred,
+                                    ctx.blk,
+                                )
+                            {
+                                DemandCtx {
+                                    guard: Some(st.reach[then_pred]),
+                                    ..ctx
+                                }
+                            } else {
+                                ctx
+                            }
+                        } else if then_widened {
+                            DemandCtx::at(then_pred, crate::structure::Bool::TRUE, None)
+                        } else {
+                            DemandCtx::at(then_pred, st.reach[then_pred], None)
+                        };
+                        if let Some((esrc, em)) = exec_branch_neg
+                            && then_ctx.blk != usize::MAX
+                            && bool_valid_forward(st, cfg, du, loop_idx, em, esrc, then_ctx.blk)
+                        {
+                            then_ctx = then_ctx.with_neg(em);
+                        }
+                        let if_widened = st.reach[if_pred] != crate::structure::Bool::TRUE
+                            && (emit_st.reach[if_pred] == crate::structure::Bool::TRUE
+                                || emit_st.guards[if_pred]
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(gi, g)| g.is_some() && st.guards[if_pred][gi].is_none()));
+                        let pr_if = p.blocks[if_pred]
+                            .insts
+                            .iter()
+                            .rev()
+                            .find(|i| {
+                                matches!(
+                                    i.name(),
+                                    "s_and_saveexec_b32"
+                                        | "s_and_saveexec_b64"
+                                        | "s_or_saveexec_b32"
+                                        | "s_or_saveexec_b64"
+                                )
+                            })
+                            .and_then(|i| i.read(Reg::S(EXEC)))
+                            .and_then(|ev| st.masks.get(&ev).copied())
+                            .filter(|&m| {
+                                m != crate::structure::Bool::TRUE
+                                    && m != crate::structure::Bool::FALSE
+                            })
+                            .unwrap_or(st.reach[if_pred]);
+                        let if_pruned = !if_widened
+                            || (pr_if != crate::structure::Bool::TRUE
+                                && ctx.blk != usize::MAX
+                                && bool_valid_forward(
+                                    st, cfg, du, loop_idx, pr_if, if_pred, ctx.blk,
+                                )
+                                && !ctx.meet_with(&st.bools, &[(pr_if, false)], meets));
+                        let if_ctx = if pr_if != crate::structure::Bool::TRUE
+                            && ctx.blk != usize::MAX
+                            && bool_valid_forward(st, cfg, du, loop_idx, pr_if, if_pred, ctx.blk)
+                        {
+                            ctx.with_neg(pr_if)
+                        } else if pr_if != crate::structure::Bool::TRUE
+                            && bool_valid_forward(st, cfg, du, loop_idx, pr_if, if_pred, if_pred)
+                        {
+                            DemandCtx::at(if_pred, crate::structure::Bool::TRUE, None)
+                                .with_neg(pr_if)
+                        } else {
+                            ctx
                         };
                         for (ep_idx, &earg) in pblk.phis[epi].args.iter().enumerate() {
                             if pblk.preds[ep_idx] == then_pred {
-                                push(earg, child_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
+                                if then_pruned {
+                                    tied_seeds.push(earg);
+                                } else {
+                                    push(
+                                        earg,
+                                        then_ctx,
+                                        &cone,
+                                        &mut real_live,
+                                        &mut seen_ctx,
+                                        &mut work,
+                                    );
+                                }
                             } else if pblk.preds[ep_idx] == if_pred {
-                                tied_seeds.push(earg);
+                                if if_pruned {
+                                    tied_seeds.push(earg);
+                                } else {
+                                    push(
+                                        earg,
+                                        if_ctx,
+                                        &cone,
+                                        &mut real_live,
+                                        &mut seen_ctx,
+                                        &mut work,
+                                    );
+                                }
                             }
                         }
                         continue;
                     }
-                    let child_ctx = if dom_ctx && is_forward {
+                    if ctx.blk != usize::MAX && is_forward && cfg.rpo[pred] <= cfg.rpo[ctx.blk] {
+                        let edge = edge_conditions(st, pred, b);
+                        let edge_len = edge.len();
+                        let edge_valid = !edge.is_empty()
+                            && edge
+                                .iter()
+                                .all(|&(ev, _)| bool_valid_forward(st, cfg, du, loop_idx, ev, pred, ctx.blk));
+                        if edge_valid {
+                            if !ctx.meet_with(&st.bools, &edge, meets) {
+                                let mut branch_pruned = false;
+                                if pred_widened_in_emit
+                                    && !emit_st.wide.contains(&pred)
+                                    && let crate::structure::LaneExit::Branch {
+                                        when,
+                                        taken,
+                                        not_taken,
+                                    } = st.exits[pred]
+                                    && taken != not_taken
+                                    && let Some(last_inst) = p.blocks[pred].insts.last()
+                                {
+                                    let last_name = last_inst.name();
+                                    if matches!(last_name, "s_cbranch_execz" | "s_cbranch_execnz")
+                                        && let Some(em) = last_inst
+                                            .read(Reg::S(EXEC))
+                                            .and_then(|ev| st.masks.get(&ev).copied())
+                                            .filter(|&m| {
+                                                m != crate::structure::Bool::TRUE
+                                                    && m != crate::structure::Bool::FALSE
+                                            })
+                                    {
+                                        // `!emit_st.wide.contains(&pred)` means `Lower` emits a
+                                        // per-lane branch on `em` for all lanes (active + inactive).
+                                        let em_dir = match (last_name, b == taken, b == not_taken) {
+                                            ("s_cbranch_execz", true, _) => Some(false),
+                                            ("s_cbranch_execz", _, true) => Some(true),
+                                            ("s_cbranch_execnz", true, _) => Some(true),
+                                            ("s_cbranch_execnz", _, true) => Some(false),
+                                            _ => None,
+                                        };
+                                        if let Some(dir) = em_dir
+                                            && bool_valid_forward(
+                                                st, cfg, du, loop_idx, em, pred, ctx.blk,
+                                            )
+                                            && !ctx.meet_with(&st.bools, &[(em, dir)], meets)
+                                        {
+                                            branch_pruned = true;
+                                        }
+                                    } else if matches!(
+                                        last_name,
+                                        "s_cbranch_vccz"
+                                            | "s_cbranch_vccnz"
+                                            | "s_cbranch_scc0"
+                                            | "s_cbranch_scc1"
+                                    ) && st.bools.support(when).into_iter().all(|atom| {
+                                        let av = match atom {
+                                            crate::structure::Atom::Lane(av)
+                                            | crate::structure::Atom::Uniform(av)
+                                            | crate::structure::Atom::Phi(av)
+                                            | crate::structure::Atom::Quad(av)
+                                            | crate::structure::Atom::Opaque(av) => av,
+                                            crate::structure::Atom::Constant(_) => return true,
+                                        };
+                                        du.def_block(av) == Some(pred)
+                                    }) {
+                                        let branch_dir = if b == taken {
+                                            Some(true)
+                                        } else if b == not_taken {
+                                            Some(false)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(dir) = branch_dir
+                                            && bool_valid_forward(
+                                                st, cfg, du, loop_idx, when, pred, ctx.blk,
+                                            )
+                                            && !ctx.meet_with(&st.bools, &[(when, dir)], meets)
+                                        {
+                                            branch_pruned = true;
+                                        }
+                                    }
+                                }
+                                if !pred_widened_in_emit || branch_pruned {
+                                    tied_seeds.push(arg);
+                                    continue;
+                                }
+                                let pr = st.reach[pred];
+                                let pr_contradicted = edge_len == 1
+                                    || (pr != crate::structure::Bool::TRUE
+                                        && bool_valid_forward(st, cfg, du, loop_idx, pr, pred, ctx.blk)
+                                        && !ctx.meet_with(&st.bools, &[(pr, true)], meets));
+                                let mut widened_ctx = if pr_contradicted {
+                                    make_widened_ctx(ctx, pr)
+                                } else {
+                                    ctx
+                                };
+                                if let Some((esrc, em)) = exec_branch_neg
+                                    && widened_ctx.blk != usize::MAX
+                                    && bool_valid_forward(
+                                        st,
+                                        cfg,
+                                        du,
+                                        loop_idx,
+                                        em,
+                                        esrc,
+                                        widened_ctx.blk,
+                                    )
+                                {
+                                    widened_ctx = widened_ctx.with_neg(em);
+                                }
+                                push(arg, widened_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
+                                continue;
+                            }
+                        }
+                        if dom_ctx
+                            && ctx.reach == st.reach[ctx.blk]
+                            && let Some((branch_blk, arm_val)) =
+                                const_phi_arm_contradiction(p, cfg, du, b, pred_idx, ctx.blk)
+                        {
+                            let all_lanes_contradicted = !emit_st.wide.contains(&branch_blk)
+                                && value_const_u32_unguarded(p, st, emit_st, du, arm_val).is_some();
+                            if !pred_widened_in_emit || all_lanes_contradicted {
+                                tied_seeds.push(arg);
+                                continue;
+                            }
+                            let widened_ctx = make_widened_ctx(ctx, st.reach[pred]);
+                            push(arg, widened_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
+                            continue;
+                        }
+                    }
+                    let mut child_ctx = if dom_ctx && is_forward {
                         ctx
                     } else if is_forward {
-                        DemandCtx {
-                            blk: pred,
-                            reach: st.reach[pred],
-                            guard: None,
-                            neg0: None,
-                            neg1: None,
+                        if ctx.blk != usize::MAX && cfg.rpo[pred] <= cfg.rpo[ctx.blk] {
+                            if pred_widened_in_emit {
+                                let pr = st.reach[pred];
+                                if pr != crate::structure::Bool::TRUE
+                                    && bool_valid_forward(st, cfg, du, loop_idx, pr, pred, ctx.blk)
+                                    && !ctx.meet_with(&st.bools, &[(pr, true)], meets)
+                                {
+                                    ctx.with_neg(pr)
+                                } else {
+                                    ctx
+                                }
+                            } else if ctx.reach != crate::structure::Bool::TRUE
+                                || ctx.guard.is_some()
+                                || ctx.negs[0].is_some()
+                            {
+                                if ctx.guard.is_none()
+                                    && st.reach[pred] != crate::structure::Bool::TRUE
+                                    && bool_valid_forward(
+                                        st,
+                                        cfg,
+                                        du,
+                                        loop_idx,
+                                        st.reach[pred],
+                                        pred,
+                                        ctx.blk,
+                                    )
+                                {
+                                    DemandCtx {
+                                        guard: Some(st.reach[pred]),
+                                        ..ctx
+                                    }
+                                } else {
+                                    ctx
+                                }
+                            } else {
+                                DemandCtx::at(pred, st.reach[pred], None)
+                            }
+                        } else if pred_widened_in_emit {
+                            DemandCtx::at(pred, crate::structure::Bool::TRUE, None)
+                        } else {
+                            DemandCtx::at(pred, st.reach[pred], None)
                         }
                     } else {
                         DemandCtx::TOP
                     };
+                    if let Some((esrc, em)) = exec_branch_neg
+                        && child_ctx.blk != usize::MAX
+                        && bool_valid_forward(st, cfg, du, loop_idx, em, esrc, child_ctx.blk)
+                    {
+                        child_ctx = child_ctx.with_neg(em);
+                    }
                     push(arg, child_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
                 }
             }
@@ -1135,15 +1774,36 @@ fn live_outs_of_region(
                     continue;
                 }
                 let inst = &p.blocks[b].insts[ii];
-                let inst_ctx = DemandCtx {
-                    blk: b,
-                    reach: st.reach[b],
-                    guard: st.guards[b][ii],
-                    neg0: None,
-                    neg1: None,
+                let blk_widened = st.reach[b] != crate::structure::Bool::TRUE
+                    && emit_st.reach[b] == crate::structure::Bool::TRUE;
+                let widened_emit_guard = matches!(reg, Reg::V(_))
+                    && ((st.guards[b][ii].is_none() && emit_st.guards[b][ii].is_some())
+                        || (blk_widened && st.guards[b][ii].is_some()));
+                let widened_gd = if st.guards[b][ii].is_none() {
+                    inst.read(Reg::S(EXEC))
+                        .and_then(|ev| st.masks.get(&ev).copied())
+                        .filter(|&m| {
+                            m != crate::structure::Bool::TRUE && m != crate::structure::Bool::FALSE
+                        })
+                        .unwrap_or(st.reach[b])
+                } else {
+                    st.reach[b]
                 };
-                for rv in real_src_reads(p, inst) {
-                    push(rv, inst_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
+                let widened_gd_valid_at_ctx = widened_emit_guard
+                    && widened_gd != crate::structure::Bool::TRUE
+                    && ctx.blk != usize::MAX
+                    && (ctx.blk == b
+                        || bool_valid_forward(st, cfg, du, loop_idx, widened_gd, b, ctx.blk));
+                let need_active_srcs = if widened_gd_valid_at_ctx {
+                    ctx.meet_with(&st.bools, &[(widened_gd, true)], meets)
+                } else {
+                    true
+                };
+                if need_active_srcs {
+                    let inst_ctx = DemandCtx::at(b, st.reach[b], st.guards[b][ii]);
+                    for rv in real_src_reads(p, inst) {
+                        push(rv, inst_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
+                    }
                 }
                 if matches!(reg, Reg::V(_))
                     && let Some(old) = inst.read(reg)
@@ -1155,33 +1815,34 @@ fn live_outs_of_region(
                                 if pb == b
                                     && p.blocks[pb].phis[pi].reg == reg
                                     && p.blocks[pb].phis[pi].args.contains(&v));
-                        let same_block_same_guard = ctx.blk == b && ctx.guard == Some(gd);
+                        let same_block_same_guard = ctx.blk == b
+                            && ctx.guard == Some(gd)
+                            && (!blk_widened || ctx.reach == st.reach[b]);
+                        let reach_always_holds = !blk_widened
+                            || (widened_gd_valid_at_ctx
+                                && !ctx.meet_with(&st.bools, &[(widened_gd, false)], meets));
+                        let gd_valid = ctx.blk != usize::MAX
+                            && (ctx.blk == b
+                                || bool_valid_forward(st, cfg, du, loop_idx, gd, b, ctx.blk));
                         let old_unobservable = is_waterfall_overwrite
                             || same_block_same_guard
-                            || (ctx.blk != usize::MAX
-                                && cfg.dominates(b, ctx.blk)
-                                && (ctx.blk == b || conds_immutable_at(st, du, loop_idx, b, &[(gd, false)]))
-                                && {
-                                    let mut terms = Vec::with_capacity(5);
-                                    ctx.push_terms(&mut terms);
-                                    terms.push((gd, false));
-                                    !st.bools.meet_seen(&terms, meets)
-                                });
+                            || (reach_always_holds
+                                && gd_valid
+                                && !ctx.meet_with(&st.bools, &[(gd, false)], meets));
                         if old_unobservable {
                             tied_seeds.push(old);
                         } else {
-                            let base_ctx = if ctx.blk != usize::MAX && cfg.dominates(b, ctx.blk) {
+                            let base_ctx = if ctx.blk != usize::MAX && cfg.rpo[b] <= cfg.rpo[ctx.blk]
+                            {
                                 ctx
+                            } else if blk_widened {
+                                DemandCtx::at(b, crate::structure::Bool::TRUE, None)
                             } else {
-                                DemandCtx {
-                                    blk: b,
-                                    reach: st.reach[b],
-                                    guard: None,
-                                    neg0: None,
-                                    neg1: None,
-                                }
+                                DemandCtx::at(b, st.reach[b], None)
                             };
-                            let old_ctx = if conds_immutable_at(st, du, loop_idx, b, &[(gd, false)]) {
+                            let old_ctx = if reach_always_holds
+                                && bool_valid_forward(st, cfg, du, loop_idx, gd, b, base_ctx.blk)
+                            {
                                 base_ctx.with_neg(gd)
                             } else {
                                 base_ctx
@@ -1189,10 +1850,33 @@ fn live_outs_of_region(
                             push(old, old_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
                         }
                     } else if emit_st.guards[b][ii].is_some() {
-                        // In wave-wide / paired lowering (`emit_st`), `Lower` still emits a
-                        // guarded select reading `old` even though per-lane `st` proves `old`
-                        // is never observed by any active lane.
-                        tied_seeds.push(old);
+                        // In wave-wide / paired lowering (`emit_st`), `Lower` executes block `b`
+                        // for the whole wave when any lane is active (`waveAllTrue` skip), so
+                        // `!st.reach[b]` lanes also flow through `b -> join` and observe `old`
+                        // via `select(guard, new, old)`. Keep `old` live on `!st.reach[b]` lanes
+                        // whenever `ctx` can observe `!st.reach[b]`; only demote to `tied_seeds`
+                        // (`DeadScratch`) when `ctx` proves `!st.reach[b]` is unobservable.
+                        let gd = widened_gd;
+                        let same_block_active =
+                            ctx.blk == b && (ctx.reach == gd || ctx.reach == st.reach[b]);
+                        let old_unobservable = gd != crate::structure::Bool::TRUE
+                            && (same_block_active
+                                || (widened_gd_valid_at_ctx
+                                    && !ctx.meet_with(&st.bools, &[(gd, false)], meets)));
+                        if old_unobservable {
+                            tied_seeds.push(old);
+                        } else {
+                            let old_ctx = if widened_gd_valid_at_ctx {
+                                ctx.with_neg(gd)
+                            } else if gd != crate::structure::Bool::TRUE
+                                && bool_valid_forward(st, cfg, du, loop_idx, gd, b, b)
+                            {
+                                DemandCtx::at(b, crate::structure::Bool::TRUE, None).with_neg(gd)
+                            } else {
+                                DemandCtx::TOP
+                            };
+                            push(old, old_ctx, &cone, &mut real_live, &mut seen_ctx, &mut work);
+                        }
                     }
                 }
             }
@@ -1268,44 +1952,15 @@ fn live_outs_of_region(
     // (`!hc` where `hc` holds for every write to `reg` inside `region`). Those lanes
     // never execute any write to `reg` inside `region`, so `v` is bit-identical to the
     // register's pre-loop entry value (`Passthrough(init)`).
-    let mut header_active: Vec<crate::structure::Bool> = Vec::with_capacity(2);
-    if st.reach[header] != crate::structure::Bool::TRUE {
-        header_active.push(st.reach[header]);
-    }
-    if let Some(exec_phi) = p.blocks[header]
-        .phis
-        .iter()
-        .find(|ph| matches!(ph.reg, Reg::S(c) if c == EXEC || c == EXEC + 1))
-    {
-        if let Some(epos) = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred) {
-            if let Some(mask_args) = st.phi_masks.get(&exec_phi.value) {
-                let em = mask_args[epos];
-                if em != crate::structure::Bool::TRUE && !header_active.contains(&em) {
-                    header_active.push(em);
-                }
-            }
-        }
-    }
-    // Keep only conditions whose SSA atoms are defined outside `region` and dominate `header`.
-    let hc_atoms_dom_blk = |hc: crate::structure::Bool, blk: usize| -> bool {
-        st.bools.support(hc).into_iter().all(|atom| {
-            let av = match atom {
-                crate::structure::Atom::Lane(v)
-                | crate::structure::Atom::Uniform(v)
-                | crate::structure::Atom::Phi(v)
-                | crate::structure::Atom::Quad(v)
-                | crate::structure::Atom::Opaque(v) => v,
-                crate::structure::Atom::Constant(_) => return true,
-            };
-            du.def_block(av)
-                .is_some_and(|db| !region.contains(&db) && cfg.dominates(db, blk))
-        })
-    };
-    header_active.retain(|&hc| hc_atoms_dom_blk(hc, header));
+    let header_active = region_header_active_masks(p, st, cfg, du, header, entry_pred, region);
 
     let mut inactive_only: HashSet<Value> = HashSet::new();
     if !header_active.is_empty() {
         let mut reg_untouched_cache: HashMap<(crate::structure::Bool, Reg), bool> = HashMap::new();
+        let mut proven_sub_hc_cache: HashMap<
+            crate::structure::Bool,
+            HashMap<Value, crate::structure::Bool>,
+        > = HashMap::new();
         for &(v, reg) in &real_out {
             if !matches!(reg, Reg::V(_)) {
                 continue;
@@ -1320,40 +1975,25 @@ fn live_outs_of_region(
                 let only_inactive_demand = ctxs.iter().all(|ctx| {
                     if ctx.blk == usize::MAX
                         || cfg.rpo[ctx.blk] < cfg.rpo[header]
-                        || !hc_atoms_dom_blk(hc, ctx.blk)
+                        || !bool_valid_forward(st, cfg, du, loop_idx, hc, header, ctx.blk)
                     {
                         return false;
                     }
-                    let mut terms = Vec::with_capacity(5);
-                    ctx.push_terms(&mut terms);
-                    terms.push((hc, true));
-                    !st.bools.meet_seen(&terms, meets)
+                    !ctx.meet_with(&st.bools, &[(hc, true)], meets)
                 });
                 if !only_inactive_demand {
                     continue;
                 }
-                let untouched = *reg_untouched_cache.entry((hc, reg)).or_insert_with(|| {
-                    for &rb in region {
-                        for (ii, inst) in p.blocks[rb].insts.iter().enumerate() {
-                            if !inst.writes.iter().any(|&(wr, _)| wr == reg) {
-                                continue;
-                            }
-                            let mut terms = Vec::with_capacity(3);
-                            terms.push((hc, false));
-                            if st.reach[rb] != crate::structure::Bool::TRUE {
-                                terms.push((st.reach[rb], true));
-                            }
-                            if let Some(gd) = st.guards[rb][ii] {
-                                terms.push((gd, true));
-                            }
-                            if st.bools.meet_seen(&terms, meets) {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                });
-                if untouched {
+                if region_reg_untouched_when_inactive(
+                    p,
+                    st,
+                    meets,
+                    region,
+                    hc,
+                    reg,
+                    &mut proven_sub_hc_cache,
+                    &mut reg_untouched_cache,
+                ) {
                     inactive_only.insert(v);
                     break;
                 }
@@ -1361,7 +2001,14 @@ fn live_outs_of_region(
         }
     }
 
-    (real_out, tied_out, inactive_only)
+    let mut live_ctxs: HashMap<Value, Vec<DemandCtx>> = HashMap::with_capacity(real_out.len());
+    for &(v, _) in &real_out {
+        if let Some(ctxs) = seen_ctx.remove(&v) {
+            live_ctxs.insert(v, ctxs);
+        }
+    }
+
+    (real_out, tied_out, inactive_only, live_ctxs)
 }
 
 /// Returns true iff `b` is a single-block RDNA2 non-uniform descriptor waterfall loop
@@ -1476,7 +2123,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
             }
         }
     }
-    let mut shared_meets = crate::structure::Meets::default();
+    let mut shared_meets = crate::structure::FastMeets::default();
     let mut plan = Plan::default();
 
     struct PendingQuery {
@@ -1553,16 +2200,24 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
     // explicitly seeding their ray inputs & callback external reads as live roots)
     // avoids false live-outs when dead scratch registers flow into a second BVH loop.
     let mut active: Vec<bool> = vec![true; pending.len()];
-    let mut extra_live_init_roots: Vec<Vec<Value>> = vec![Vec::new(); pending.len()];
+    let mut extra_live_init_roots: Vec<HashMap<Value, Vec<DemandCtx>>> =
+        vec![HashMap::new(); pending.len()];
+    let mut unwidened_live_init_roots: Vec<HashMap<Value, Vec<DemandCtx>>> =
+        vec![HashMap::new(); pending.len()];
     let mut final_post_loads: HashMap<Site, AttrLoad> = HashMap::new();
     let mut final_post_elim: HashSet<Site> = HashSet::new();
 
     loop {
-        // Step 1: Collect extra live roots from all currently active regions.
-        let mut per_region_roots: Vec<Vec<Value>> = Vec::with_capacity(pending.len());
+        // Step 1: Collect extra live roots with exact `DemandCtx` from all currently active regions.
+        let mut per_region_roots: Vec<Vec<(Value, DemandCtx)>> = Vec::with_capacity(pending.len());
+        let mut per_region_unwidened_roots: Vec<Vec<(Value, DemandCtx)>> =
+            Vec::with_capacity(pending.len());
         for (qi, pq) in pending.iter().enumerate() {
-            let mut roots = Vec::new();
+            let mut roots: Vec<(Value, DemandCtx)> = Vec::new();
+            let mut unwidened_roots: Vec<(Value, DemandCtx)> = Vec::new();
             if active[qi] {
+                let h = pq.query.header;
+                let h_ctx = DemandCtx::at(h, analysis_st.reach[h], None);
                 for rv in pq
                     .query
                     .origin
@@ -1571,33 +2226,48 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                     .chain([&pq.query.t_min, &pq.query.t_max, &pq.query.instance_mask])
                 {
                     if let RayVal::Value(v) = *rv {
-                        roots.push(v);
+                        roots.push((v, h_ctx));
                     }
                 }
                 if let Some(v) = pq.query.dyn_cull_flags {
-                    roots.push(v);
+                    roots.push((v, h_ctx));
                 }
                 if let Some(v) = pq.query.dyn_opaque_flags {
-                    roots.push(v);
+                    roots.push((v, h_ctx));
                 }
                 if let Some(v) = pq.query.dyn_skip_opaque_flags {
-                    roots.push(v);
+                    roots.push((v, h_ctx));
                 }
                 if let Some(ref cb) = pq.query.callback {
+                    let cb_ctx = DemandCtx::at(cb.entry, analysis_st.reach[cb.entry], None);
                     for acc in &cb.accums {
                         if let RayVal::Value(v) = acc.init {
-                            roots.push(v);
+                            roots.push((v, h_ctx));
                         }
+                    }
+                    if let Some((_, RayVal::Value(ff_iv))) = cb.committed_front_face_phi {
+                        roots.push((ff_iv, cb_ctx));
                     }
                     for &(_, seeded_rv) in &cb.seeded_consts {
                         if let RayVal::Value(v) = seeded_rv {
-                            roots.push(v);
+                            roots.push((v, cb_ctx));
                         }
                     }
                 }
-                roots.extend(&extra_live_init_roots[qi]);
+                unwidened_roots.extend_from_slice(&roots);
+                for (&iv, ctxs) in &extra_live_init_roots[qi] {
+                    for &c in ctxs {
+                        roots.push((iv, c));
+                    }
+                }
+                for (&iv, ctxs) in &unwidened_live_init_roots[qi] {
+                    for &c in ctxs {
+                        unwidened_roots.push((iv, c));
+                    }
+                }
             }
             per_region_roots.push(roots);
+            per_region_unwidened_roots.push(unwidened_roots);
         }
 
         // Step 2: Classify live-outs for every active region.
@@ -1608,11 +2278,13 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                 continue;
             }
             let mut other_ignored: HashSet<usize> = HashSet::new();
-            let mut extra_roots: Vec<Value> = Vec::new();
+            let mut extra_roots: Vec<(Value, DemandCtx)> = Vec::new();
+            let mut unwidened_extra_roots: Vec<(Value, DemandCtx)> = Vec::new();
             for (oj, opq) in pending.iter().enumerate() {
                 if oj != qi && active[oj] {
                     other_ignored.extend(&opq.query.skipped_blocks);
                     extra_roots.extend(&per_region_roots[oj]);
+                    unwidened_extra_roots.extend(&per_region_unwidened_roots[oj]);
                 }
             }
             let region = &regions[pending[qi].region_idx];
@@ -1628,6 +2300,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                 &pending[qi].region_blocks,
                 &other_ignored,
                 &extra_roots,
+                &unwidened_extra_roots,
                 &pending[qi].query,
                 pending[qi].hit_t,
                 pending[qi].bary_u,
@@ -1639,24 +2312,20 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                 pending[qi].tri_node_ptr,
             );
             match res {
-                Ok((live_outs, inst_defs, tri_defs)) => {
-                    for &(_, kind) in &live_outs {
-                        let init_rv = match kind {
-                            LiveOutKind::CommittedRayT { init }
-                            | LiveOutKind::CommittedBaryU { init }
-                            | LiveOutKind::CommittedBaryV { init }
-                            | LiveOutKind::CommittedFrontFace { init }
-                            | LiveOutKind::CommittedInstPtr { init }
-                            | LiveOutKind::CommittedTriPtr { init }
-                            | LiveOutKind::Passthrough(init) => Some(init),
-                            _ => None,
-                        };
-                        if let Some(RayVal::Value(iv)) = init_rv {
-                            if !extra_live_init_roots[qi].contains(&iv) {
-                                extra_live_init_roots[qi].push(iv);
-                                roots_changed = true;
-                            }
-                        }
+                Ok((live_outs, inst_defs, tri_defs, live_ctxs, unwidened_live_ctxs)) => {
+                    let h = pending[qi].query.header;
+                    let fallback = [DemandCtx::at(h, analysis_st.reach[h], None)];
+                    if propagate_live_out_init_roots(
+                        &live_outs,
+                        pending[qi].query.callback.as_ref(),
+                        &live_ctxs,
+                        unwidened_live_ctxs.as_ref(),
+                        &fallback,
+                        parts.st.wide != analysis_st.wide,
+                        &mut extra_live_init_roots[qi],
+                        &mut unwidened_live_init_roots[qi],
+                    ) {
+                        roots_changed = true;
                     }
                     pending[qi].query.live_outs = live_outs;
                     pending[qi].inst_ptr_defs = inst_defs;
@@ -2052,13 +2721,180 @@ fn resolve_entry_ray_val(
     None
 }
 
+#[inline]
+fn is_guarded_vgpr_def(
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
+    b: usize,
+    ii: usize,
+    reg: Reg,
+) -> bool {
+    matches!(reg, Reg::V(_))
+        && (analysis_st.guards[b][ii].is_some() || emit_st.guards[b][ii].is_some())
+}
+
+/// Evaluates `v` to a constant u32 ONLY when every VGPR instruction along the copy chain
+/// is unguarded in both `analysis_st` and `emit_st` (safe across all lanes, including
+/// inactive lanes that retain a tied-dst `old` value when a guarded write is skipped).
+fn value_const_u32_unguarded(
+    p: &Program,
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
+    du: &DefUse,
+    mut v: Value,
+) -> Option<u32> {
+    for _ in 0..8 {
+        match du.def.get(&v).copied()? {
+            Def::Inst(b, ii, wreg) => {
+                if is_guarded_vgpr_def(analysis_st, emit_st, b, ii, wreg) {
+                    return None;
+                }
+                let inst = &p.blocks[b].insts[ii];
+                if let Some(k) = inst_const_u32(inst) {
+                    return Some(k);
+                }
+                if matches!(inst.name(), "v_mov_b32" | "s_mov_b32") {
+                    if let Some(rv) = real_src_reads(p, inst).into_iter().next() {
+                        v = rv;
+                        continue;
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolves a value used inside `region_blocks` back to a `RayVal` dominating `header`,
+/// preserving guarded VGPR writes as `RayVal::Value(cur)` instead of folding them to
+/// bare constants so inactive lanes retain their prior tied-dst register values.
+#[allow(clippy::too_many_arguments)]
+fn resolve_entry_ray_val_all_lanes(
+    p: &Program,
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
+    cfg: &Cfg,
+    du: &DefUse,
+    header: usize,
+    entry_pred: usize,
+    region_blocks: &HashSet<usize>,
+    v: Value,
+) -> Option<RayVal> {
+    let mut cur = v;
+    let mut seen = HashSet::new();
+    while seen.insert(cur) {
+        if let Some(k) = value_const_u32_unguarded(p, analysis_st, emit_st, du, cur) {
+            return Some(RayVal::Const(k));
+        }
+        if matches!(du.def.get(&cur), Some(Def::Input(_))) {
+            return Some(RayVal::Value(cur));
+        }
+        let db = du.def_block(cur)?;
+        if !region_blocks.contains(&db) && cfg.dominates(db, header) {
+            return Some(RayVal::Value(cur));
+        }
+        match du.def.get(&cur).copied()? {
+            Def::Phi(pb, pi) if pb == header => {
+                let pos = p.blocks[pb].preds.iter().position(|&q| q == entry_pred)?;
+                cur = p.blocks[pb].phis[pi].args[pos];
+            }
+            Def::Inst(b, ii, wreg) => {
+                if is_guarded_vgpr_def(analysis_st, emit_st, b, ii, wreg) {
+                    return None;
+                }
+                let inst = &p.blocks[b].insts[ii];
+                match inst.name() {
+                    "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
+                        if let Some(k) = inst_const_u32(inst) {
+                            return Some(RayVal::Const(k));
+                        }
+                        cur = real_src_reads(p, inst).into_iter().next()?;
+                    }
+                    "v_cndmask_b32" => {
+                        let Fields::Valu(vf) = &inst.fields else {
+                            return None;
+                        };
+                        let a = operand_ray_val(inst, vf.src.first()?)?;
+                        let b_rv = operand_ray_val(inst, vf.src.get(1)?)?;
+                        let ra = match a {
+                            RayVal::Const(k) => Some(RayVal::Const(k)),
+                            RayVal::Value(av) => {
+                                let av2 = header_entry_val(p, du, header, entry_pred, av);
+                                if av2 != cur {
+                                    resolve_entry_ray_val_all_lanes(
+                                        p,
+                                        analysis_st,
+                                        emit_st,
+                                        cfg,
+                                        du,
+                                        header,
+                                        entry_pred,
+                                        region_blocks,
+                                        av2,
+                                    )
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let rb = match b_rv {
+                            RayVal::Const(k) => Some(RayVal::Const(k)),
+                            RayVal::Value(bv) => {
+                                let bv2 = header_entry_val(p, du, header, entry_pred, bv);
+                                if bv2 != cur {
+                                    resolve_entry_ray_val_all_lanes(
+                                        p,
+                                        analysis_st,
+                                        emit_st,
+                                        cfg,
+                                        du,
+                                        header,
+                                        entry_pred,
+                                        region_blocks,
+                                        bv2,
+                                    )
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let (Some(x), Some(y)) = (ra, rb) {
+                            if x == y {
+                                return Some(x);
+                            }
+                        }
+                        if let RayVal::Value(bv) = b_rv {
+                            let bdb = du.def_block(bv)?;
+                            if !region_blocks.contains(&bdb) && cfg.dominates(bdb, header) {
+                                if let RayVal::Value(av) = a {
+                                    if matches!(du.def.get(&av), Some(Def::Phi(pb, _)) if *pb == header) {
+                                        return Some(RayVal::Value(bv));
+                                    }
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Proves that `v` is strictly loop-invariant inside `region_blocks`, resolving to a single
 /// constant or pre-loop dominating value along EVERY path (including all phi incoming arms,
 /// both arms of any `v_cndmask_b32`, and tied-dst `old` reads on guarded VGPR writes).
 /// Unlike `resolve_entry_ray_val`, this NEVER peels a mutated loop-carried phi to its entry edge.
+#[allow(clippy::too_many_arguments)]
 fn resolve_loop_invariant_val(
     p: &Program,
     st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
     cfg: &Cfg,
     du: &DefUse,
     header: usize,
@@ -2081,7 +2917,7 @@ fn resolve_loop_invariant_val(
         if !seen.insert(cur) {
             continue;
         }
-        if let Some(k) = value_const_u32(p, du, cur) {
+        if let Some(k) = value_const_u32_unguarded(p, st, emit_st, du, cur) {
             if !record(&mut resolved, RayVal::Const(k)) {
                 return None;
             }
@@ -2109,7 +2945,7 @@ fn resolve_loop_invariant_val(
             }
             Def::Inst(b, ii, wreg) => {
                 let inst = &p.blocks[b].insts[ii];
-                if st.guards[b][ii].is_some() && matches!(wreg, Reg::V(_)) {
+                if is_guarded_vgpr_def(st, emit_st, b, ii, wreg) {
                     let old = inst.read(wreg)?;
                     work.push(old);
                 }
@@ -3379,7 +4215,12 @@ fn analyze_region_structure(
         &mut cb_eliminated,
     )?;
 
-    let mut const_ray_flags = cull_flags | opaque_flags;
+    let const_skip_opaque_flags = if callback.is_none() && dyn_skip_opaque_flags.is_none() {
+        detect_pre_tri_const_cull_opaque(p, du, &region_blocks, tri_blk)
+    } else {
+        0
+    };
+    let mut const_ray_flags = cull_flags | opaque_flags | const_skip_opaque_flags;
     if callback.is_none() {
         // Pure opaque: ensure zero extra side-effect / texture / buffer ops in region_blocks.
         for &b in &region_blocks {
@@ -3395,8 +4236,16 @@ fn analyze_region_structure(
                 }
             }
         }
-        // If shader commits all triangles unconditionally (no tri+48 opaque test), pass FORCE_OPAQUE.
-        if !has_opaque_check && (const_ray_flags & (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_FORCE_NON_OPAQUE)) == 0 {
+        // If shader commits all triangles unconditionally (no tri+48 opaque test and no
+        // constant opacity culling), pass FORCE_OPAQUE.
+        if !has_opaque_check
+            && (const_ray_flags
+                & (RAY_FLAG_FORCE_OPAQUE
+                    | RAY_FLAG_FORCE_NON_OPAQUE
+                    | RAY_FLAG_CULL_OPAQUE
+                    | RAY_FLAG_CULL_NON_OPAQUE))
+                == 0
+        {
             const_ray_flags |= RAY_FLAG_FORCE_OPAQUE;
         }
         if opaque_accept_first {
@@ -3510,6 +4359,284 @@ fn extract_dyn_skip_opaque_flags(
     None
 }
 
+/// Checks whether `v` computes the console triangle+instance opacity expression
+/// `(tri_hdr & 1) | inst_opaque_bits` (`v_and_or_b32(_, 1, _)` or `v_or_b32(v_and_b32(_, 1), _)`).
+fn is_opaque_expr(p: &Program, du: &DefUse, v: Value) -> bool {
+    let Some(Def::Inst(b, i, _)) = du.def.get(&v).copied() else {
+        return false;
+    };
+    let inst = &p.blocks[b].insts[i];
+    match (inst.name(), &inst.fields) {
+        ("v_and_or_b32", Fields::Valu(vf)) => {
+            vf.src.get(1).and_then(operand_const) == Some(1)
+                || vf.src.first().and_then(operand_const) == Some(1)
+        }
+        ("v_or_b32", Fields::Valu(_)) => real_src_reads(p, inst).into_iter().any(|rv| {
+            let Some(Def::Inst(ab, ai, _)) = du.def.get(&rv).copied() else {
+                return false;
+            };
+            let ainst = &p.blocks[ab].insts[ai];
+            ainst.name() == "v_and_b32"
+                && matches!(
+                    &ainst.fields,
+                    Fields::Valu(avf)
+                        if avf.src.first().and_then(operand_const) == Some(1)
+                            || avf.src.get(1).and_then(operand_const) == Some(1)
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// Evaluates whether a lane mask instruction computes `is_opaque == 1` (`Some(true)`)
+/// or `is_opaque != 1` (`Some(false)`).
+fn match_opaque_cmp_inst(p: &Program, du: &DefUse, inst: &Inst) -> Option<bool> {
+    let is_eq = match inst.name() {
+        "v_cmp_eq_u32" | "v_cmpx_eq_u32" => true,
+        "v_cmp_ne_u32" | "v_cmpx_ne_u32" => false,
+        _ => return None,
+    };
+    let Fields::Valu(vf) = &inst.fields else {
+        return None;
+    };
+    let has_const_1 = vf.src.first().and_then(operand_const) == Some(1)
+        || vf.src.get(1).and_then(operand_const) == Some(1);
+    if !has_const_1 {
+        return None;
+    }
+    if real_src_reads(p, inst)
+        .into_iter()
+        .any(|rv| is_opaque_expr(p, du, rv))
+    {
+        Some(is_eq)
+    } else {
+        None
+    }
+}
+
+/// Traces a scalar lane mask SSA value back to a triangle opacity comparison.
+/// Returns `Some(true)` if the mask is true for opaque triangles, `Some(false)` if
+/// true for non-opaque triangles.
+fn trace_opaque_cmp(p: &Program, du: &DefUse, v: Value, depth: u8) -> Option<bool> {
+    if depth >= 6 {
+        return None;
+    }
+    let Some(Def::Inst(b, i, _)) = du.def.get(&v).copied() else {
+        return None;
+    };
+    let inst = &p.blocks[b].insts[i];
+    if let Some(pol) = match_opaque_cmp_inst(p, du, inst) {
+        return Some(pol);
+    }
+    match (inst.name(), &inst.fields) {
+        ("s_not_b32" | "s_not_b64", _) => real_src_reads(p, inst)
+            .into_iter()
+            .find_map(|rv| trace_opaque_cmp(p, du, rv, depth + 1))
+            .map(|pol| !pol),
+        ("s_xor_b32" | "s_xor_b64", Fields::Sop { src, .. })
+            if src.iter().any(|op| operand_const(op) == Some(0xFFFF_FFFF)) =>
+        {
+            real_src_reads(p, inst)
+                .into_iter()
+                .find_map(|rv| trace_opaque_cmp(p, du, rv, depth + 1))
+                .map(|pol| !pol)
+        }
+        ("s_and_b32" | "s_and_b64" | "s_mov_b32" | "s_mov_b64", _) => real_src_reads(p, inst)
+            .into_iter()
+            .find_map(|rv| trace_opaque_cmp(p, du, rv, depth + 1)),
+        _ => None,
+    }
+}
+
+/// Detects a constant pre-triangle opacity-cull branch guarding `tri_blk`:
+/// when a predecessor of `tri_blk` inside `region_blocks` tests
+/// `is_opaque = ((tri_hdr & 1) | inst_opaque_bits) == 1` and skips `tri_blk` for
+/// non-opaque triangles, returns `RAY_FLAG_CULL_NON_OPAQUE (0x80)` (or
+/// `RAY_FLAG_CULL_OPAQUE (0x40)` when opaque triangles are skipped).
+fn detect_pre_tri_const_cull_opaque(
+    p: &Program,
+    du: &DefUse,
+    region_blocks: &HashSet<usize>,
+    tri_blk: usize,
+) -> u32 {
+    for &pb in &p.blocks[tri_blk].preds {
+        if !region_blocks.contains(&pb) {
+            continue;
+        }
+        let crate::ir::Exit::Branch { taken, not_taken } = p.blocks[pb].exit else {
+            continue;
+        };
+        if taken != tri_blk && not_taken != tri_blk {
+            continue;
+        }
+        let skip_blk = if taken == tri_blk { not_taken } else { taken };
+        if skip_blk == tri_blk || !region_blocks.contains(&skip_blk) {
+            continue;
+        }
+        let Some(br) = p.blocks[pb].insts.last() else {
+            continue;
+        };
+        let (cond_is_opaque, true_goes_to_tri) = match br.name() {
+            "s_cbranch_execz" | "s_cbranch_execnz" => {
+                let mut pol = None;
+                for inst in p.blocks[pb].insts.iter().rev() {
+                    if inst.write(Reg::S(EXEC)).is_none() {
+                        continue;
+                    }
+                    pol = match inst.name() {
+                        "v_cmpx_eq_u32" | "v_cmpx_ne_u32" => match_opaque_cmp_inst(p, du, inst),
+                        "s_and_saveexec_b32" | "s_and_saveexec_b64" => real_src_reads(p, inst)
+                            .into_iter()
+                            .find_map(|rv| trace_opaque_cmp(p, du, rv, 0)),
+                        "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => real_src_reads(p, inst)
+                            .into_iter()
+                            .find_map(|rv| trace_opaque_cmp(p, du, rv, 0))
+                            .map(|b| !b),
+                        _ => None,
+                    };
+                    break;
+                }
+                let t = (br.name() == "s_cbranch_execz" && not_taken == tri_blk)
+                    || (br.name() == "s_cbranch_execnz" && taken == tri_blk);
+                (pol, t)
+            }
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                let pol = p.blocks[pb]
+                    .insts
+                    .iter()
+                    .rev()
+                    .find_map(|inst| inst.write(Reg::S(VCC)))
+                    .and_then(|v| trace_opaque_cmp(p, du, v, 0));
+                let t = (br.name() == "s_cbranch_vccz" && not_taken == tri_blk)
+                    || (br.name() == "s_cbranch_vccnz" && taken == tri_blk);
+                (pol, t)
+            }
+            "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                let mut pol = None;
+                for inst in p.blocks[pb].insts.iter().rev() {
+                    if inst.write(Reg::Scc).is_none() {
+                        continue;
+                    }
+                    pol = match (inst.name(), &inst.fields) {
+                        (
+                            "s_and_b32" | "s_and_b64" | "s_and_saveexec_b32"
+                            | "s_and_saveexec_b64",
+                            _,
+                        ) => real_src_reads(p, inst)
+                            .into_iter()
+                            .find_map(|rv| trace_opaque_cmp(p, du, rv, 0)),
+                        ("s_andn2_saveexec_b32" | "s_andn2_saveexec_b64", _) => {
+                            real_src_reads(p, inst)
+                                .into_iter()
+                                .find_map(|rv| trace_opaque_cmp(p, du, rv, 0))
+                                .map(|b| !b)
+                        }
+                        ("s_cmp_eq_u32" | "s_cmp_lg_u32", Fields::Sop { src, .. })
+                            if src.iter().any(|op| operand_const(op) == Some(0)) =>
+                        {
+                            let invert = inst.name() == "s_cmp_eq_u32";
+                            real_src_reads(p, inst)
+                                .into_iter()
+                                .find_map(|rv| trace_opaque_cmp(p, du, rv, 0))
+                                .map(|b| if invert { !b } else { b })
+                        }
+                        _ => None,
+                    };
+                    break;
+                }
+                let t = (br.name() == "s_cbranch_scc0" && not_taken == tri_blk)
+                    || (br.name() == "s_cbranch_scc1" && taken == tri_blk);
+                (pol, t)
+            }
+            _ => (None, false),
+        };
+        if let Some(is_opq) = cond_is_opaque {
+            let tri_runs_when_opaque = if true_goes_to_tri { is_opq } else { !is_opq };
+            return if tri_runs_when_opaque {
+                RAY_FLAG_CULL_NON_OPAQUE
+            } else {
+                RAY_FLAG_CULL_OPAQUE
+            };
+        }
+    }
+    0
+}
+
+/// Propagates live-out `init` value roots for one active region into the widened
+/// (`extra_live_init_roots`) and exact unwidened (`unwidened_live_init_roots`) fixed-point
+/// maps. When `unwidened_live_ctxs` is `Some(uw_ctxs)`, a `v_out` absent/empty in `uw_ctxs`
+/// is proven dead in exact `analysis_st` and MUST NOT fall back to widened `live_ctxs`.
+#[allow(clippy::too_many_arguments)]
+fn propagate_live_out_init_roots(
+    live_outs: &[(Value, LiveOutKind)],
+    callback: Option<&Callback>,
+    live_ctxs: &HashMap<Value, Vec<DemandCtx>>,
+    unwidened_live_ctxs: Option<&HashMap<Value, Vec<DemandCtx>>>,
+    fallback: &[DemandCtx],
+    is_widened: bool,
+    extra_live_init_roots: &mut HashMap<Value, Vec<DemandCtx>>,
+    unwidened_live_init_roots: &mut HashMap<Value, Vec<DemandCtx>>,
+) -> bool {
+    let merge_roots = |map: &mut HashMap<Value, Vec<DemandCtx>>,
+                       iv: Value,
+                       ctxs: &[DemandCtx],
+                       changed: &mut bool| {
+        let entry = map.entry(iv).or_default();
+        for &c in ctxs {
+            if entry.iter().any(|e| e.subsumes(&c)) {
+                continue;
+            }
+            entry.retain(|e| !c.subsumes(e));
+            if entry.len() >= 32 {
+                entry.clear();
+                entry.push(DemandCtx::TOP);
+            } else {
+                entry.push(c);
+            }
+            *changed = true;
+        }
+    };
+    let mut roots_changed = false;
+    for &(v_out, kind) in live_outs {
+        let init_rv = match kind {
+            LiveOutKind::CommittedRayT { init }
+            | LiveOutKind::CommittedBaryU { init }
+            | LiveOutKind::CommittedBaryV { init }
+            | LiveOutKind::CommittedFrontFace { init }
+            | LiveOutKind::CommittedInstPtr { init }
+            | LiveOutKind::CommittedTriPtr { init }
+            | LiveOutKind::Passthrough(init) => Some(init),
+            LiveOutKind::CallbackAccum(ai) => callback
+                .and_then(|cb| cb.accums.get(ai))
+                .map(|a| a.init),
+            _ => None,
+        };
+        if let Some(RayVal::Value(iv)) = init_rv {
+            let ctxs: &[DemandCtx] = live_ctxs
+                .get(&v_out)
+                .filter(|cs| !cs.is_empty())
+                .map(|cs| cs.as_slice())
+                .unwrap_or(fallback);
+            merge_roots(extra_live_init_roots, iv, ctxs, &mut roots_changed);
+            if is_widened {
+                if let Some(uw_ctxs) = unwidened_live_ctxs {
+                    if let Some(uctxs) = uw_ctxs.get(&v_out).filter(|cs| !cs.is_empty()) {
+                        merge_roots(
+                            unwidened_live_init_roots,
+                            iv,
+                            uctxs.as_slice(),
+                            &mut roots_changed,
+                        );
+                    }
+                } else {
+                    merge_roots(unwidened_live_init_roots, iv, ctxs, &mut roots_changed);
+                }
+            }
+        }
+    }
+    roots_changed
+}
+
 /// Pass 2: classifies all live-outs for a structurally proven region, ignoring dead
 /// scratch phis in other surviving regions' skipped blocks.
 #[allow(clippy::too_many_arguments)]
@@ -3520,11 +4647,12 @@ fn classify_region_live_outs(
     loop_idx: &LoopIndex,
     du: &DefUse,
     phi_mask_users: &HashMap<Value, Vec<Value>>,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     region: &BvhRegion,
     region_blocks: &HashSet<usize>,
     other_ignored: &HashSet<usize>,
-    extra_roots: &[Value],
+    extra_roots: &[(Value, DemandCtx)],
+    unwidened_extra_roots: &[(Value, DemandCtx)],
     query: &LiftedQuery,
     hit_t: Value,
     bary_u: Option<Value>,
@@ -3534,13 +4662,22 @@ fn classify_region_live_outs(
     is_template_a: bool,
     meta_loads: &[(Site, [Value; 4])],
     tri_node_ptr: Value,
-) -> Result<(Vec<(Value, LiveOutKind)>, HashSet<Value>, HashSet<Value>), String> {
+) -> Result<
+    (
+        Vec<(Value, LiveOutKind)>,
+        HashSet<Value>,
+        HashSet<Value>,
+        HashMap<Value, Vec<DemandCtx>>,
+        Option<HashMap<Value, Vec<DemandCtx>>>,
+    ),
+    String,
+> {
     let p = parts.p;
     let st = parts.st;
     let header = region.outer.header;
     let entry_pred = region.outer.entries[0];
 
-    let (raw_live_outs, tied_live_outs, inactive_only) = live_outs_of_region(
+    let (raw_live_outs, tied_live_outs, inactive_only, live_ctxs) = live_outs_of_region(
         p,
         analysis_st,
         parts.st,
@@ -3602,35 +4739,141 @@ fn classify_region_live_outs(
         (HashSet::new(), HashSet::new())
     };
 
+    struct UnwidenedFallbackState {
+        real_set: HashSet<Value>,
+        inactive_only: HashSet<Value>,
+        live_ctxs: HashMap<Value, Vec<DemandCtx>>,
+        header_active: Vec<crate::structure::Bool>,
+        proven_sub_hc_cache:
+            HashMap<crate::structure::Bool, HashMap<Value, crate::structure::Bool>>,
+        reg_untouched_cache: HashMap<(crate::structure::Bool, Reg), bool>,
+    }
+    let mut unwidened_state: Option<UnwidenedFallbackState> = None;
+
     for (v, reg) in raw_live_outs {
-        let kind = classify_live_out(
-            p,
-            analysis_st,
-            cfg,
-            du,
-            region,
-            region_blocks,
-            header,
-            entry_pred,
-            v,
-            hit_t,
-            bary_u,
-            bary_v,
-            front_face,
-            tmax_phis,
-            query.callback.as_ref(),
-            is_template_a,
-            meta_loads,
-            &tb_inst_aliases,
-            &tb_tri_aliases,
-        )
-        .or_else(|| {
-            if !inactive_only.contains(&v) || !matches!(reg, Reg::V(_)) {
-                return None;
-            }
-            resolve_inactive_vgpr_init(p, cfg, du, header, entry_pred, region_blocks, v, reg)
-                .map(LiveOutKind::Passthrough)
-        })
+        let inactive_passthrough = if inactive_only.contains(&v) && matches!(reg, Reg::V(_)) {
+            resolve_inactive_vgpr_init(
+                p,
+                analysis_st,
+                parts.st,
+                cfg,
+                du,
+                header,
+                entry_pred,
+                region_blocks,
+                v,
+                reg,
+            )
+            .map(LiveOutKind::Passthrough)
+        } else {
+            None
+        };
+        let kind = inactive_passthrough
+            .or_else(|| {
+                classify_live_out(
+                    p,
+                    analysis_st,
+                    parts.st,
+                    cfg,
+                    du,
+                    region,
+                    region_blocks,
+                    header,
+                    entry_pred,
+                    v,
+                    reg,
+                    hit_t,
+                    bary_u,
+                    bary_v,
+                    front_face,
+                    tmax_phis,
+                    query.callback.as_ref(),
+                    is_template_a,
+                    meta_loads,
+                    &tb_inst_aliases,
+                    &tb_tri_aliases,
+                )
+            })
+            .or_else(|| {
+                // Under branch widening (`WAVE32-FOLD` / `paired()`), every lane executes the
+                // exact same sequence of active writes and reads as in unwidened `analysis_st`.
+                // A VGPR live-out that only survives through widened downstream `select(exec,
+                // new, old)` chains (e.g. post-query shader-binning loops) yet is dead on every
+                // active `hc` lane in `analysis_st` and untouched inside `region` on every
+                // inactive `!hc` lane is bit-identical to its dominating pre-region value on all
+                // inactive lanes and unobservable on all active lanes (`Passthrough(init)`,
+                // never zeroed as `DeadScratch`).
+                if parts.st.wide == analysis_st.wide || !matches!(reg, Reg::V(_)) {
+                    return None;
+                }
+                let uw = unwidened_state.get_or_insert_with(|| {
+                    let (uw_real, _, uw_inactive, uw_ctxs) = live_outs_of_region(
+                        p,
+                        analysis_st,
+                        analysis_st,
+                        cfg,
+                        loop_idx,
+                        du,
+                        phi_mask_users,
+                        meets,
+                        header,
+                        entry_pred,
+                        region_blocks,
+                        other_ignored,
+                        unwidened_extra_roots,
+                    );
+                    let real_set: HashSet<Value> = uw_real.into_iter().map(|(rv, _)| rv).collect();
+                    let header_active = region_header_active_masks(
+                        p,
+                        analysis_st,
+                        cfg,
+                        du,
+                        header,
+                        entry_pred,
+                        region_blocks,
+                    );
+                    UnwidenedFallbackState {
+                        real_set,
+                        inactive_only: uw_inactive,
+                        live_ctxs: uw_ctxs,
+                        header_active,
+                        proven_sub_hc_cache: HashMap::new(),
+                        reg_untouched_cache: HashMap::new(),
+                    }
+                });
+                let dead_in_analysis = !uw.real_set.contains(&v);
+                if !dead_in_analysis && !uw.inactive_only.contains(&v) {
+                    return None;
+                }
+                let untouched = uw.header_active.iter().any(|&hc| {
+                    region_reg_untouched_when_inactive(
+                        p,
+                        analysis_st,
+                        meets,
+                        region_blocks,
+                        hc,
+                        reg,
+                        &mut uw.proven_sub_hc_cache,
+                        &mut uw.reg_untouched_cache,
+                    )
+                });
+                if !untouched {
+                    return None;
+                }
+                let init_rv = resolve_inactive_vgpr_init(
+                    p,
+                    analysis_st,
+                    parts.st,
+                    cfg,
+                    du,
+                    header,
+                    entry_pred,
+                    region_blocks,
+                    v,
+                    reg,
+                )?;
+                Some(LiveOutKind::Passthrough(init_rv))
+            })
         .ok_or_else(|| {
             let def_s = match du.def.get(&v) {
                 Some(Def::Phi(pb, pi)) => format!("phi B{pb} args={:?}", p.blocks[*pb].phis[*pi].args.iter().map(|a| a.0).collect::<Vec<_>>()),
@@ -3702,10 +4945,196 @@ fn classify_region_live_outs(
                     }
                 }
                 let cb_ptrs = query.callback.as_ref().map(|c| (c.cand_inst_ptr, c.cand_tri_ptr, c.entry, c.end, c.end_stop, c.blocks.len()));
+                let ctx_desc: Vec<String> = live_ctxs
+                    .get(&v)
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        if c.blk == usize::MAX {
+                            "TOP".to_owned()
+                        } else {
+                            let negs: Vec<crate::structure::Bool> =
+                                c.negs.iter().flatten().copied().collect();
+                            format!("B{}(r={:?},g={:?},negs={negs:?})", c.blk, c.reach, c.guard)
+                        }
+                    })
+                    .collect();
+                let mut hcs: Vec<crate::structure::Bool> = Vec::new();
+                if analysis_st.reach[header] != crate::structure::Bool::TRUE {
+                    hcs.push(analysis_st.reach[header]);
+                }
+                if let Some(ep) = p.blocks[header]
+                    .phis
+                    .iter()
+                    .find(|ph| matches!(ph.reg, Reg::S(c) if c == EXEC || c == EXEC + 1))
+                    && let Some(epos) = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred)
+                {
+                    if let Some(&entry_mask) = analysis_st.masks.get(&ep.args[epos])
+                        && entry_mask != crate::structure::Bool::TRUE
+                        && entry_mask != crate::structure::Bool::FALSE
+                        && !hcs.contains(&entry_mask)
+                    {
+                        hcs.push(entry_mask);
+                    }
+                    if let Some(ma) = analysis_st.phi_masks.get(&ep.value) {
+                        let em = ma[epos];
+                        if em != crate::structure::Bool::TRUE && !hcs.contains(&em) {
+                            hcs.push(em);
+                        }
+                    }
+                }
+                let mut hc_diag: Vec<String> = Vec::new();
+                let mut tmp_meets = crate::structure::FastMeets::default();
+                for &hc in &hcs {
+                    let bad_dom: Vec<String> = analysis_st
+                        .bools
+                        .support(hc)
+                        .into_iter()
+                        .filter_map(|atom| {
+                            let av = match atom {
+                                crate::structure::Atom::Lane(av)
+                                | crate::structure::Atom::Uniform(av)
+                                | crate::structure::Atom::Phi(av)
+                                | crate::structure::Atom::Quad(av)
+                                | crate::structure::Atom::Opaque(av) => av,
+                                crate::structure::Atom::Constant(_) => return None,
+                            };
+                            match du.def.get(&av).copied() {
+                                Some(Def::Input(_)) => None,
+                                Some(Def::Phi(db, _) | Def::Inst(db, _, _))
+                                    if !region_blocks.contains(&db)
+                                        && cfg.rpo[db] <= cfg.rpo[header] =>
+                                {
+                                    None
+                                }
+                                other => Some(format!("v{}@{other:?}", av.0)),
+                            }
+                        })
+                        .collect();
+                    if !bad_dom.is_empty() {
+                        hc_diag.push(format!("hc={hc:?} drop_dom={bad_dom:?}"));
+                        continue;
+                    }
+                    let mut fail_why = "pass_demand".to_owned();
+                    if let Some(ctxs) = live_ctxs.get(&v) {
+                        for c in ctxs {
+                            if c.blk == usize::MAX || cfg.rpo[c.blk] < cfg.rpo[header] {
+                                fail_why = format!("rpo@B{}", c.blk);
+                                break;
+                            }
+                            if !bool_valid_forward(analysis_st, cfg, du, loop_idx, hc, header, c.blk) {
+                                fail_why = format!("bvf@B{}", c.blk);
+                                break;
+                            }
+                            if c.meet_with(&analysis_st.bools, &[(hc, true)], &mut tmp_meets) {
+                                fail_why = format!("sat@B{}", c.blk);
+                                break;
+                            }
+                        }
+                    }
+                    if fail_why == "pass_demand" {
+                        // Also report first failing write site in `untouched` + proven phi count.
+                        let mut cand_phis: Vec<(usize, Value, crate::structure::Bool)> = Vec::new();
+                        for &rb in region_blocks {
+                            for phi in &p.blocks[rb].phis {
+                                if analysis_st.phi_masks.contains_key(&phi.value)
+                                    && let Some(&ep_b) = analysis_st.masks.get(&phi.value)
+                                    && ep_b != crate::structure::Bool::TRUE
+                                    && ep_b != crate::structure::Bool::FALSE
+                                {
+                                    cand_phis.push((rb, phi.value, ep_b));
+                                }
+                            }
+                        }
+                        let raw_c = cand_phis.len();
+                        loop {
+                            let cmap: HashMap<Value, crate::structure::Bool> =
+                                cand_phis.iter().map(|&(_, pv, pb)| (pv, pb)).collect();
+                            let prev = cand_phis.len();
+                            cand_phis.retain(|&(rb, pv, _)| {
+                                let Some(ems) = analysis_st.phi_masks.get(&pv) else { return false };
+                                let preds = &p.blocks[rb].preds;
+                                ems.len() == preds.len()
+                                    && preds.iter().enumerate().all(|(pi, &q)| {
+                                        let em = ems[pi];
+                                        let mut terms = edge_conditions(analysis_st, q, rb);
+                                        if em != crate::structure::Bool::TRUE {
+                                            terms.push((em, true));
+                                        }
+                                        let mut en: Vec<crate::structure::Bool> = Vec::new();
+                                        for &(tb, _) in &terms {
+                                            for atom in analysis_st.bools.support(tb) {
+                                                if let crate::structure::Atom::Phi(av) = atom
+                                                    && let Some(&pb) = cmap.get(&av)
+                                                    && !en.contains(&pb)
+                                                {
+                                                    en.push(pb);
+                                                }
+                                            }
+                                        }
+                                        terms.push((hc, false));
+                                        for pb in en {
+                                            terms.push((pb, false));
+                                        }
+                                        !analysis_st.bools.meet_fast(&terms, 2048, &mut tmp_meets)
+                                    })
+                            });
+                            if cand_phis.len() == prev {
+                                break;
+                            }
+                        }
+                        let pmap: HashMap<Value, crate::structure::Bool> =
+                            cand_phis.iter().map(|&(_, pv, pb)| (pv, pb)).collect();
+                        let mut bad_w = format!("untouched_ok(p={}/{raw_c})", pmap.len());
+                        'outer_w: for &rb in region_blocks {
+                            for (ii, inst) in p.blocks[rb].insts.iter().enumerate() {
+                                if !inst.writes.iter().any(|&(wr, _)| wr == reg) {
+                                    continue;
+                                }
+                                let mut terms = Vec::with_capacity(6);
+                                if analysis_st.reach[rb] != crate::structure::Bool::TRUE {
+                                    terms.push((analysis_st.reach[rb], true));
+                                }
+                                if let Some(gd) = analysis_st.guards[rb][ii] {
+                                    terms.push((gd, true));
+                                }
+                                let mut en: Vec<crate::structure::Bool> = Vec::new();
+                                for &(tb, _) in &terms {
+                                    for atom in analysis_st.bools.support(tb) {
+                                        if let crate::structure::Atom::Phi(av) = atom
+                                            && let Some(&pb) = pmap.get(&av)
+                                            && !en.contains(&pb)
+                                        {
+                                            en.push(pb);
+                                        }
+                                    }
+                                }
+                                terms.push((hc, false));
+                                for pb in en {
+                                    terms.push((pb, false));
+                                }
+                                if analysis_st.bools.meet_fast(&terms, 2048, &mut tmp_meets) {
+                                    bad_w = format!(
+                                        "touch@B{rb}.i{ii}({},r={:?},g={:?},p={}/{raw_c})",
+                                        inst.name(),
+                                        analysis_st.reach[rb],
+                                        analysis_st.guards[rb][ii],
+                                        pmap.len()
+                                    );
+                                    break 'outer_w;
+                                }
+                            }
+                        }
+                        fail_why = format!("pass_demand->{bad_w}");
+                    }
+                    hc_diag.push(format!("hc={hc:?}:{fail_why}"));
+                }
                 eprintln!(
-                    "[HW-RT] live-out v{} ({reg:?}) H=B{header} tmplA={is_template_a} cb={cb_ptrs:?} inactive={} hit_t={:?} bary=({bary_u:?},{bary_v:?}) ff={front_face:?} leaves=[{}] real_uses=[{}]",
+                    "[HW-RT] live-out v{} ({reg:?}) H=B{header} tmplA={is_template_a} cb={cb_ptrs:?} inactive={} hcd=[{}] ctxs=[{}] hit_t={:?} bary=({bary_u:?},{bary_v:?}) ff={front_face:?} leaves=[{}] real_uses=[{}]",
                     v.0,
                     inactive_only.contains(&v),
+                    hc_diag.join(";"),
+                    ctx_desc.join(","),
                     hit_t,
                     ldesc.join("; "),
                     post_uses.join(", "),
@@ -3842,7 +5271,56 @@ fn classify_region_live_outs(
         }
     }
 
-    Ok((live_outs, inst_ptr_defs, tri_ptr_defs))
+    let unwidened_live_ctxs = if let Some(s) = unwidened_state {
+        Some(s.live_ctxs)
+    } else if parts.st.wide != analysis_st.wide
+        && !other_ignored.is_empty()
+        && live_outs.iter().any(|&(_, kind)| {
+            matches!(
+                kind,
+                LiveOutKind::CommittedRayT {
+                    init: RayVal::Value(_)
+                } | LiveOutKind::CommittedBaryU {
+                    init: RayVal::Value(_)
+                } | LiveOutKind::CommittedBaryV {
+                    init: RayVal::Value(_)
+                } | LiveOutKind::CommittedFrontFace {
+                    init: RayVal::Value(_)
+                } | LiveOutKind::CommittedInstPtr {
+                    init: RayVal::Value(_)
+                } | LiveOutKind::CommittedTriPtr {
+                    init: RayVal::Value(_)
+                } | LiveOutKind::Passthrough(RayVal::Value(_))
+                    | LiveOutKind::CallbackAccum(_)
+            )
+        })
+    {
+        let (_, _, _, uw_ctxs) = live_outs_of_region(
+            p,
+            analysis_st,
+            analysis_st,
+            cfg,
+            loop_idx,
+            du,
+            phi_mask_users,
+            meets,
+            header,
+            entry_pred,
+            region_blocks,
+            other_ignored,
+            unwidened_extra_roots,
+        );
+        Some(uw_ctxs)
+    } else {
+        None
+    };
+    Ok((
+        live_outs,
+        inst_ptr_defs,
+        tri_ptr_defs,
+        live_ctxs,
+        unwidened_live_ctxs,
+    ))
 }
 
 /// Detects whether the triangle hit path dispatches to a non-opaque candidate callback
@@ -3889,6 +5367,8 @@ fn detect_callback_and_commit_mode(
         // inside `tri_blk`'s hit block (branchless `v_cmpx_ne_u32(1, is_opaque)` ... `s_mov exec`).
         if let Some(inline_cb) = detect_inline_ff_min_t_callback(
             p,
+            analysis_st,
+            parts.st,
             cfg,
             du,
             region,
@@ -4149,7 +5629,7 @@ fn detect_callback_and_commit_mode(
     }
     let cb_loops = cfg.natural_loops(p);
     let cb_loop_idx = LoopIndex::build(p.blocks.len(), &cb_loops);
-    let mut cb_meets = crate::structure::Meets::default();
+    let mut cb_meets = crate::structure::FastMeets::default();
     let cb_dead_addr = collect_callback_dead_addr_insts(
         p,
         analysis_st,
@@ -4194,6 +5674,8 @@ fn detect_callback_and_commit_mode(
                 if let Some(ff_v) = front_face
                     && let Some(ff_init) = check_committed_front_face_phi(
                         p,
+                        analysis_st,
+                        parts.st,
                         cfg,
                         du,
                         region,
@@ -4215,6 +5697,8 @@ fn detect_callback_and_commit_mode(
                 // so a read-modify-write accumulator is never misclassified as a loop-invariant constant.
                 if let Some(acc) = check_callback_accumulator(
                     p,
+                    analysis_st,
+                    parts.st,
                     cfg,
                     du,
                     region,
@@ -4239,6 +5723,7 @@ fn detect_callback_and_commit_mode(
                 if let Some(const_rv) = resolve_loop_invariant_val(
                     p,
                     analysis_st,
+                    parts.st,
                     cfg,
                     du,
                     header,
@@ -4340,6 +5825,8 @@ fn detect_callback_and_commit_mode(
             }
             if let Some(acc) = check_callback_accumulator(
                 p,
+                analysis_st,
+                parts.st,
                 cfg,
                 du,
                 region,
@@ -4390,6 +5877,8 @@ fn detect_callback_and_commit_mode(
 
 fn detect_inline_ff_min_t_callback(
     p: &Program,
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
     cfg: &Cfg,
     du: &DefUse,
     region: &BvhRegion,
@@ -4503,7 +5992,17 @@ fn detect_inline_ff_min_t_callback(
         } else {
             continue;
         };
-        let init = resolve_entry_ray_val(p, cfg, du, header, entry_pred, region_blocks, init_arg)?;
+        let init = resolve_entry_ray_val_all_lanes(
+            p,
+            analysis_st,
+            emit_st,
+            cfg,
+            du,
+            header,
+            entry_pred,
+            region_blocks,
+            init_arg,
+        )?;
         let min_val = inst.writes.first()?.1;
         acc_info = Some((acc_phi, outer_phi, init, min_val));
         break;
@@ -4640,8 +6139,8 @@ fn is_opaque_dispatch_block(p: &Program, du: &DefUse, b: usize) -> bool {
     false
 }
 
-/// Checks if a pure-opaque `tri_blk` writes STOP (`0` in Template A, `1` in Template B)
-/// into the traversal termination register on a hit.
+/// Checks if a pure-opaque `tri_blk` writes STOP (`0` in Template A or Template B Form B,
+/// `1` in Template B Form A) into the traversal termination register on a hit.
 fn detect_pure_opaque_accept_first(
     p: &Program,
     du: &DefUse,
@@ -4650,31 +6149,184 @@ fn detect_pure_opaque_accept_first(
     is_template_a: bool,
     tri_blk: usize,
 ) -> bool {
-    if is_template_a {
-        // Find the loop state register tested by `v_cmpx_ne_u32 [3, state]` in the latch block.
-        let latch = region.outer.latches.first().copied();
-        let mut state_reg = None;
-        if let Some(lb) = latch {
-            for inst in &p.blocks[lb].insts {
-                if inst.name() == "v_cmpx_ne_u32" {
+    if !is_template_a {
+        // Template B Form A: check if `tri_blk` writes constant `1` into the inner-loop abort
+        // flag tested by `v_cmp_ne_u32 [0, abort_reg]` in the inner latch block.
+        if let Some(ref inlp) = region.inner
+            && let Some(&inner_latch) = inlp.latches.first()
+        {
+            let mut abort_reg = None;
+            for inst in &p.blocks[inner_latch].insts {
+                if inst.name() == "v_cmp_ne_u32" {
                     if let Fields::Valu(vf) = &inst.fields {
-                        if vf.src.first().and_then(operand_const) == Some(3) {
+                        if vf.src.first().and_then(operand_const) == Some(0) {
                             if let Some(Operand::Vector { reg, .. }) = vf.src.get(1) {
-                                state_reg = Some(*reg);
+                                abort_reg = Some(*reg);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(areg) = abort_reg {
+                let mut check_blks = vec![tri_blk];
+                if let crate::ir::Exit::Branch { not_taken, .. } = p.blocks[tri_blk].exit {
+                    if region_blocks.contains(&not_taken) {
+                        check_blks.push(not_taken);
+                    }
+                }
+                for cb in check_blks {
+                    for inst in &p.blocks[cb].insts {
+                        if let Some(w) = inst.write(Reg::V(areg)) {
+                            if value_const_u32(p, du, w) == Some(1) {
+                                return true;
+                            }
+                            if inst.name() == "v_cndmask_b32" {
+                                if let Fields::Valu(vf) = &inst.fields {
+                                    let c0 = vf.src.first().and_then(operand_const);
+                                    let c1 = vf.src.get(1).and_then(operand_const);
+                                    if matches!((c0, c1), (Some(1), Some(0)) | (Some(0), Some(1))) {
+                                        return true;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        // Check if `tri_blk` writes `v_cndmask_b32(0, 3, reject_mask)` into `state_reg`.
+    }
+
+    let op_const_u32 = |inst: &Inst, op: &Operand| -> Option<u32> {
+        match operand_ray_val(inst, op)? {
+            RayVal::Const(k) => Some(k),
+            RayVal::Value(v) => {
+                if let Some(k) = value_const_u32(p, du, v) {
+                    return Some(k);
+                }
+                if let Some(Def::Phi(pb, pi)) = du.def.get(&v).copied() {
+                    let args = &p.blocks[pb].phis[pi].args;
+                    let mut non_self = args.iter().copied().filter(|&a| a != v);
+                    let first = value_const_u32(p, du, non_self.next()?)?;
+                    if non_self.all(|a| value_const_u32(p, du, a) == Some(first)) {
+                        return Some(first);
+                    }
+                }
+                None
+            }
+        }
+    };
+
+    // Template A and Template B Form B: find the loop state SSA value (and register) tested
+    // against `3` (continue) in the outer or inner latch blocks (or their immediate
+    // predecessors inside `region_blocks`).
+    let mut latch_check_blks = Vec::new();
+    let inner_latches = region
+        .inner
+        .as_ref()
+        .map(|inlp| inlp.latches.as_slice())
+        .unwrap_or(&[]);
+    for &lb in region.outer.latches.iter().chain(inner_latches.iter()) {
+        if !latch_check_blks.contains(&lb) {
+            latch_check_blks.push(lb);
+        }
+        for &pr in &p.blocks[lb].preds {
+            if region_blocks.contains(&pr) && !latch_check_blks.contains(&pr) {
+                latch_check_blks.push(pr);
+            }
+        }
+    }
+    let mut state_reg = None;
+    let mut state_seeds = Vec::new();
+    for lb in latch_check_blks {
+        for inst in &p.blocks[lb].insts {
+            if matches!(
+                inst.name(),
+                "v_cmpx_ne_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmp_eq_u32"
+            ) {
+                if let Fields::Valu(vf) = &inst.fields {
+                    let s0 = vf.src.first();
+                    let s1 = vf.src.get(1);
+                    let matched = if s0.and_then(|o| op_const_u32(inst, o)) == Some(3) {
+                        s1
+                    } else if s1.and_then(|o| op_const_u32(inst, o)) == Some(3) {
+                        s0
+                    } else {
+                        None
+                    };
+                    if let Some(Operand::Vector { reg, .. }) = matched {
+                        state_reg = Some(*reg);
+                        if let Some(v) = inst.read(Reg::V(*reg)) {
+                            state_seeds.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Trace the latch state SSA chain backward through Phis, `v_cndmask_b32`, and
+    // `v_mov_b32` inside `region_blocks`: if `tri_blk` writes STOP (`0`) into that
+    // chain (either via `v_cndmask_b32(0, 3)` / `(3, 0)` with inline or register
+    // constants, or via `v_mov_b32(..., 0)` under a hit-narrowed EXEC mask), opaque
+    // hits terminate traversal immediately.
+    let mut visited = HashSet::new();
+    let mut work = VecDeque::new();
+    for v in state_seeds {
+        if visited.insert(v) {
+            work.push_back((v, 0u8));
+        }
+    }
+    while let Some((cur_v, depth)) = work.pop_front() {
+        if depth > 16 {
+            continue;
+        }
+        let Some(def) = du.def.get(&cur_v).copied() else {
+            continue;
+        };
+        match def {
+            Def::Phi(pb, pi) if region_blocks.contains(&pb) => {
+                for &arg in &p.blocks[pb].phis[pi].args {
+                    if visited.insert(arg) {
+                        work.push_back((arg, depth + 1));
+                    }
+                }
+            }
+            Def::Inst(ib, ii, _) if region_blocks.contains(&ib) => {
+                let inst = &p.blocks[ib].insts[ii];
+                if ib == tri_blk {
+                    if inst.name() == "v_cndmask_b32" {
+                        if let Fields::Valu(vf) = &inst.fields {
+                            let c0 = vf.src.first().and_then(|o| op_const_u32(inst, o));
+                            let c1 = vf.src.get(1).and_then(|o| op_const_u32(inst, o));
+                            if matches!((c0, c1), (Some(0), Some(3)) | (Some(3), Some(0))) {
+                                return true;
+                            }
+                        }
+                    }
+                    if value_const_u32(p, du, cur_v) == Some(0) {
+                        return true;
+                    }
+                }
+                if matches!(inst.name(), "v_cndmask_b32" | "v_mov_b32") {
+                    for rv in real_src_reads(p, inst) {
+                        if visited.insert(rv) {
+                            work.push_back((rv, depth + 1));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Direct fallback when latch `state_reg` matches `tri_blk`'s `v_cndmask_b32` register.
+    if is_template_a {
         for inst in &p.blocks[tri_blk].insts {
             if inst.name() == "v_cndmask_b32" {
                 if let Fields::Valu(vf) = &inst.fields {
                     if let Some(Operand::Vector { reg, .. }) = vf.dst {
+                        let c0 = vf.src.first().and_then(|o| op_const_u32(inst, o));
+                        let c1 = vf.src.get(1).and_then(|o| op_const_u32(inst, o));
                         if state_reg.is_none_or(|sr| sr == reg)
-                            && operand_const(vf.src.first().unwrap_or(&Operand::Const(0))) == Some(0)
-                            && operand_const(vf.src.get(1).unwrap_or(&Operand::Const(0))) == Some(3)
+                            && matches!((c0, c1), (Some(0), Some(3)) | (Some(3), Some(0)))
                         {
                             return true;
                         }
@@ -4682,52 +6334,8 @@ fn detect_pure_opaque_accept_first(
                 }
             }
         }
-        false
-    } else {
-        // Template B: check if `tri_blk` writes constant `1` into the inner-loop abort flag
-        // tested by `v_cmp_ne_u32 [0, abort_reg]` in the inner latch block.
-        let Some(ref inlp) = region.inner else { return false };
-        let Some(&inner_latch) = inlp.latches.first() else { return false };
-        let mut abort_reg = None;
-        for inst in &p.blocks[inner_latch].insts {
-            if inst.name() == "v_cmp_ne_u32" {
-                if let Fields::Valu(vf) = &inst.fields {
-                    if vf.src.first().and_then(operand_const) == Some(0) {
-                        if let Some(Operand::Vector { reg, .. }) = vf.src.get(1) {
-                            abort_reg = Some(*reg);
-                        }
-                    }
-                }
-            }
-        }
-        let Some(areg) = abort_reg else { return false };
-        // Look at writes to `Reg::V(areg)` in `tri_blk` or its immediate hit-taken successor.
-        let mut check_blks = vec![tri_blk];
-        if let crate::ir::Exit::Branch { not_taken, .. } = p.blocks[tri_blk].exit {
-            if region_blocks.contains(&not_taken) {
-                check_blks.push(not_taken);
-            }
-        }
-        for cb in check_blks {
-            for inst in &p.blocks[cb].insts {
-                if let Some(w) = inst.write(Reg::V(areg)) {
-                    if value_const_u32(p, du, w) == Some(1) {
-                        return true;
-                    }
-                    if inst.name() == "v_cndmask_b32" {
-                        if let Fields::Valu(vf) = &inst.fields {
-                            let c0 = vf.src.first().and_then(operand_const);
-                            let c1 = vf.src.get(1).and_then(operand_const);
-                            if matches!((c0, c1), (Some(1), Some(0)) | (Some(0), Some(1))) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
     }
+    false
 }
 
 /// Finds `(end_stop, CommitCond, commit_mask_val, commit_on_true)` inside `cb_end`.
@@ -5105,6 +6713,7 @@ struct TracedBvhAddr {
 fn trace_bvh_load_addr(
     p: &Program,
     st: &crate::structure::Structured,
+    emit_st: Option<&crate::structure::Structured>,
     du: &DefUse,
     tlas_loads: &HashSet<Site>,
     inst_ptr_map: &HashMap<Value, BTreeSet<usize>>,
@@ -5332,7 +6941,8 @@ fn trace_bvh_load_addr(
                                     db == site.0 && st.guards[db][di] == st.guards[site.0][site.1];
                                 let is_guarded_clear = dn == "v_mov_b32"
                                     && matches!(k, 0 | 0xFFFF_FFFF)
-                                    && st.guards[db][di].is_some()
+                                    && (st.guards[db][di].is_some()
+                                        || emit_st.is_some_and(|est| est.guards[db][di].is_some()))
                                     && !is_saddr_zero_off
                                     && !is_same_blk_same_guard;
                                 if is_guarded_clear {
@@ -5487,10 +7097,11 @@ fn trace_bvh_load_addr(
 fn classify_bvh_global_load(
     p: &Program,
     st: &crate::structure::Structured,
+    emit_st: Option<&crate::structure::Structured>,
     cfg: &Cfg,
     loop_idx: &LoopIndex,
     du: &DefUse,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     tlas_loads: &HashSet<Site>,
     inst_ptr_map: &HashMap<Value, BTreeSet<usize>>,
     tri_ptr_map: &HashMap<Value, BTreeSet<usize>>,
@@ -5514,6 +7125,7 @@ fn classify_bvh_global_load(
     let Some(tr) = trace_bvh_load_addr(
         p,
         st,
+        emit_st,
         du,
         tlas_loads,
         inst_ptr_map,
@@ -6053,6 +7665,7 @@ fn is_inst_plus_60_load(
     let tr = trace_bvh_load_addr(
         p,
         st,
+        None,
         du,
         tlas_loads,
         inst_ptr_map,
@@ -6078,7 +7691,7 @@ fn all_uses_within_low24(
     cfg: &Cfg,
     loop_idx: &LoopIndex,
     du: &DefUse,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     v: Value,
 ) -> bool {
     let mut work: Vec<(Value, u32)> = vec![(v, 0)];
@@ -6250,7 +7863,7 @@ fn all_uses_shift_ge_8(
     cfg: &Cfg,
     loop_idx: &LoopIndex,
     du: &DefUse,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     v: Value,
 ) -> bool {
     let mut work = vec![v];
@@ -6411,7 +8024,7 @@ fn classify_callback_bvh_loads(
     // Pass 2: classify all other `global_load_*` inside callback.
     let cb_loops = cfg.natural_loops(p);
     let cb_loop_idx = LoopIndex::build(p.blocks.len(), &cb_loops);
-    let mut cb_meets = crate::structure::Meets::default();
+    let mut cb_meets = crate::structure::FastMeets::default();
     let mut used_blas_sites: HashSet<Site> = HashSet::new();
     for &b in cb_blocks {
         let limit = if b == cb_end { end_stop } else { p.blocks[b].insts.len() };
@@ -6429,6 +8042,7 @@ fn classify_callback_bvh_loads(
             let Some((fields, _, blas_sites_used)) = classify_bvh_global_load(
                 p,
                 st,
+                None,
                 cfg,
                 &cb_loop_idx,
                 du,
@@ -6476,7 +8090,7 @@ fn only_feeds_sites(
     cfg: &Cfg,
     loop_idx: &LoopIndex,
     du: &DefUse,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     v: Value,
     replaced_loads: &HashMap<Site, AttrLoad>,
     all_skipped: &HashSet<usize>,
@@ -6587,6 +8201,13 @@ fn only_feeds_sites(
                             }
                         }
                     }
+                    if cur != v
+                        && is_phi_taint_infeasible_on_edge(
+                            p, st, cfg, loop_idx, du, cur, pred, b, &seen, meets,
+                        )
+                    {
+                        continue;
+                    }
                     let pv = p.blocks[b].phis[pi].value;
                     if seen.insert(pv) {
                         work.push(pv);
@@ -6608,6 +8229,20 @@ fn is_const_phi_arm_contradicted(
     pred_idx: usize,
     use_blk: usize,
 ) -> bool {
+    const_phi_arm_contradiction(p, cfg, du, pb, pred_idx, use_blk).is_some()
+}
+
+/// Returns `Some((branch_blk, phi_arm_value))` when a dominating branch `branch_blk` between
+/// `pb` and `use_blk` tests a phi `phi_c` in `pb` against a constant contradicted by
+/// `phi_c.args[pred_idx]`.
+fn const_phi_arm_contradiction(
+    p: &Program,
+    cfg: &Cfg,
+    du: &DefUse,
+    pb: usize,
+    pred_idx: usize,
+    use_blk: usize,
+) -> Option<(usize, Value)> {
     // Walk up the dominator tree from `use_blk` to `pb`, inspecting single-edge branch entries.
     let mut cur = use_blk;
     while cur != pb {
@@ -6732,14 +8367,27 @@ fn is_const_phi_arm_contradicted(
             if let Some(raw) = cmp_res {
                 let effective = if invert { !raw } else { raw };
                 if effective != expect_true {
-                    return true;
+                    return Some((branch_blk, p.blocks[pb].phis[rhs_phi].args[pred_idx]));
                 }
             }
             break;
         }
         cur = parent;
     }
-    false
+    None
+}
+
+/// Quick filter: only phis and guarded VGPR instructions can be proven taint-infeasible.
+fn is_infeasibility_candidate(
+    st: &crate::structure::Structured,
+    du: &DefUse,
+    cur: Value,
+) -> bool {
+    match du.def.get(&cur).copied() {
+        Some(Def::Phi(..)) => true,
+        Some(Def::Inst(db, di, Reg::V(_))) => st.guards[db][di].is_some(),
+        _ => false,
+    }
 }
 
 /// Returns true iff `cur` is a phi in `pb` dominating `use_blk`, and every incoming arm of `cur`
@@ -6757,9 +8405,62 @@ fn is_phi_taint_infeasible_at(
     use_blk: usize,
     use_guard: Option<(crate::structure::Bool, bool)>,
     tainted: &HashSet<Value>,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
 ) -> bool {
-    is_phi_taint_infeasible_rec(p, st, cfg, loop_idx, du, cur, use_blk, use_guard, tainted, meets, 0)
+    if !is_infeasibility_candidate(st, du, cur) {
+        return false;
+    }
+    let mut memo: HashMap<Value, bool> = HashMap::new();
+    let mut budget: u32 = 128;
+    is_phi_taint_infeasible_rec(
+        p,
+        st,
+        cfg,
+        loop_idx,
+        du,
+        cur,
+        use_blk,
+        use_guard,
+        tainted,
+        meets,
+        0,
+        &mut memo,
+        &mut budget,
+    )
+}
+
+/// Checks if every tainted incoming arm of `cur` is BDD-infeasible on the CFG edge `pred -> succ`.
+#[allow(clippy::too_many_arguments)]
+fn is_phi_taint_infeasible_on_edge(
+    p: &Program,
+    st: &crate::structure::Structured,
+    cfg: &Cfg,
+    loop_idx: &LoopIndex,
+    du: &DefUse,
+    cur: Value,
+    pred: usize,
+    succ: usize,
+    tainted: &HashSet<Value>,
+    meets: &mut crate::structure::FastMeets,
+) -> bool {
+    if !is_infeasibility_candidate(st, du, cur) {
+        return false;
+    }
+    let branch_guard = edge_conditions(st, pred, succ)
+        .into_iter()
+        .find(|&(bv, pol)| !(pol && bv == st.reach[pred]));
+    is_phi_taint_infeasible_at(
+        p,
+        st,
+        cfg,
+        loop_idx,
+        du,
+        cur,
+        pred,
+        branch_guard,
+        tainted,
+        meets,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6773,29 +8474,39 @@ fn is_phi_taint_infeasible_rec(
     use_blk: usize,
     use_guard: Option<(crate::structure::Bool, bool)>,
     tainted: &HashSet<Value>,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     depth: u8,
+    memo: &mut HashMap<Value, bool>,
+    budget: &mut u32,
 ) -> bool {
-    if depth >= 8 {
+    if let Some(&cached) = memo.get(&cur) {
+        return cached;
+    }
+    if depth >= 8 || *budget == 0 {
         return false;
     }
+    *budget -= 1;
     let ur = st.reach[use_blk];
     let (pb, pi) = match du.def.get(&cur).copied() {
         Some(Def::Phi(pb, pi)) => (pb, pi),
         Some(Def::Inst(db, di, wreg)) => {
             if !matches!(wreg, Reg::V(_)) || !cfg.dominates(db, use_blk) {
+                memo.insert(cur, false);
                 return false;
             }
             let Some(g) = st.guards[db][di] else {
+                memo.insert(cur, false);
                 return false;
             };
             let inst = &p.blocks[db].insts[di];
             let Some(old) = inst.read(wreg) else {
+                memo.insert(cur, false);
                 return false;
             };
             if !tainted.contains(&old)
                 || real_src_reads(p, inst).iter().any(|rv| tainted.contains(rv))
             {
+                memo.insert(cur, false);
                 return false;
             }
             if conds_immutable_at(st, du, loop_idx, db, &[(g, false)]) {
@@ -6806,11 +8517,13 @@ fn is_phi_taint_infeasible_rec(
                 if let Some((ug, pol)) = use_guard {
                     terms.push((ug, pol));
                 }
-                if !st.bools.meet_seen(&terms, meets) {
+                if !st.bools.meet_fast(&terms, 2048, meets) {
+                    memo.insert(cur, true);
                     return true;
                 }
             }
-            return is_phi_taint_infeasible_rec(
+            memo.insert(cur, false);
+            let res = is_phi_taint_infeasible_rec(
                 p,
                 st,
                 cfg,
@@ -6822,13 +8535,22 @@ fn is_phi_taint_infeasible_rec(
                 tainted,
                 meets,
                 depth + 1,
+                memo,
+                budget,
             );
+            memo.insert(cur, res);
+            return res;
         }
-        _ => return false,
+        _ => {
+            memo.insert(cur, false);
+            return false;
+        }
     };
     if !cfg.dominates(pb, use_blk) {
+        memo.insert(cur, false);
         return false;
     }
+    memo.insert(cur, false);
     let blk = &p.blocks[pb];
     let mut saw_tainted = false;
     for (pred_idx, &arg) in blk.phis[pi].args.iter().enumerate() {
@@ -6851,7 +8573,7 @@ fn is_phi_taint_infeasible_rec(
             if let Some((g, pol)) = use_guard {
                 terms.push((g, pol));
             }
-            if !st.bools.meet_seen(&terms, meets) {
+            if !st.bools.meet_fast(&terms, 2048, meets) {
                 arm_infeasible = true;
             }
         }
@@ -6874,6 +8596,8 @@ fn is_phi_taint_infeasible_rec(
                 tainted,
                 meets,
                 depth + 1,
+                memo,
+                budget,
             )
         {
             arm_infeasible = true;
@@ -6882,6 +8606,7 @@ fn is_phi_taint_infeasible_rec(
             return false;
         }
     }
+    memo.insert(cur, saw_tainted);
     saw_tainted
 }
 
@@ -6890,6 +8615,8 @@ fn is_phi_taint_infeasible_rec(
 #[allow(clippy::too_many_arguments)]
 fn check_committed_front_face_phi(
     p: &Program,
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
     cfg: &Cfg,
     du: &DefUse,
     region: &BvhRegion,
@@ -6918,7 +8645,17 @@ fn check_committed_front_face_phi(
     } else {
         return None;
     };
-    let init = resolve_entry_ray_val(p, cfg, du, header, entry_pred, region_blocks, init_arg)?;
+    let init = resolve_entry_ray_val_all_lanes(
+        p,
+        analysis_st,
+        emit_st,
+        cfg,
+        du,
+        header,
+        entry_pred,
+        region_blocks,
+        init_arg,
+    )?;
     for inst in &p.blocks[cb_end].insts[end_stop..] {
         if inst.name() != "v_cndmask_b32" || !real_src_reads(p, inst).contains(&cb_commit_mask) {
             continue;
@@ -6967,7 +8704,7 @@ fn collect_callback_dead_addr_insts(
     cfg: &Cfg,
     loop_idx: &LoopIndex,
     du: &DefUse,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     cb_set: &HashSet<usize>,
     cb_end: usize,
     end_stop: usize,
@@ -7154,6 +8891,8 @@ fn collect_callback_dead_addr_insts(
 #[allow(clippy::too_many_arguments)]
 fn check_callback_accumulator(
     p: &Program,
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
     cfg: &Cfg,
     du: &DefUse,
     region: &BvhRegion,
@@ -7186,7 +8925,17 @@ fn check_callback_accumulator(
     } else {
         return None;
     };
-    let init = resolve_entry_ray_val(p, cfg, du, header, entry_pred, region_blocks, init_arg)?;
+    let init = resolve_entry_ray_val_all_lanes(
+        p,
+        analysis_st,
+        emit_st,
+        cfg,
+        du,
+        header,
+        entry_pred,
+        region_blocks,
+        init_arg,
+    )?;
     let d_pos = p.blocks[merge_blk].preds.iter().position(|&pr| !cb_set.contains(&pr))?;
     let c_pos = p.blocks[merge_blk].preds.iter().position(|&pr| pr == cb_end)?;
 
@@ -7273,6 +9022,7 @@ fn check_callback_accumulator(
 fn classify_live_out(
     p: &Program,
     analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
     cfg: &Cfg,
     du: &DefUse,
     region: &BvhRegion,
@@ -7280,6 +9030,7 @@ fn classify_live_out(
     header: usize,
     entry_pred: usize,
     v: Value,
+    reg: Reg,
     hit_t: Value,
     bary_u: Option<Value>,
     bary_v: Option<Value>,
@@ -7292,7 +9043,7 @@ fn classify_live_out(
     tb_tri_aliases: &HashSet<Value>,
 ) -> Option<LiveOutKind> {
     // 1. Direct loop-invariant passthrough of a constant or pre-loop dominating value?
-    if let Some(rv) = resolve_loop_invariant_val(p, analysis_st, cfg, du, header, region_blocks, v) {
+    if let Some(rv) = resolve_loop_invariant_val(p, analysis_st, emit_st, cfg, du, header, region_blocks, v) {
         return Some(LiveOutKind::Passthrough(rv));
     }
     // 2. Check callback accumulators.
@@ -7312,19 +9063,42 @@ fn classify_live_out(
     }
 
     // 3. Collect all non-phi leaf definitions reaching `v` inside `region_blocks` (plus header-entry `init`).
+    // Use BFS pushing `v_cndmask_b32` src0 (keep/old arm) before src1 (update/candidate arm),
+    // and track `v`'s OWN register header-phi entry arg (`own_reg_init`) separately from sibling
+    // candidate scratch phis so `cand_inst_ptr` / `cand_tri_ptr` never overwrite `v`'s pre-loop init.
     let mut leaves: Vec<Value> = Vec::new();
     let mut cndmasks: Vec<Value> = Vec::new();
     let mut inits: Vec<RayVal> = Vec::new();
-    let mut work = vec![v];
+    let mut non_cand_inits: Vec<RayVal> = Vec::new();
+    let mut own_reg_init: Option<RayVal> = None;
+    let cand_ptrs = [
+        callback.and_then(|cb| cb.cand_inst_ptr),
+        callback.and_then(|cb| cb.cand_tri_ptr),
+    ];
+    let mut work: VecDeque<Value> = VecDeque::new();
+    work.push_back(v);
     let mut seen = HashSet::new();
-    while let Some(cur) = work.pop() {
+    while let Some(cur) = work.pop_front() {
         if !seen.insert(cur) {
             continue;
         }
         let Some(db) = du.def_block(cur) else { continue };
         if !region_blocks.contains(&db) {
-            if let Some(rv) = resolve_entry_ray_val(p, cfg, du, header, entry_pred, region_blocks, cur) {
+            if let Some(rv) = resolve_entry_ray_val_all_lanes(
+                p,
+                analysis_st,
+                emit_st,
+                cfg,
+                du,
+                header,
+                entry_pred,
+                region_blocks,
+                cur,
+            ) {
                 inits.push(rv);
+                if !cand_ptrs.contains(&Some(cur)) {
+                    non_cand_inits.push(rv);
+                }
             }
             continue;
         }
@@ -7332,20 +9106,34 @@ fn classify_live_out(
             Def::Phi(pb, pi) => {
                 if pb == header {
                     if let Some(ep) = p.blocks[pb].preds.iter().position(|&pr| pr == entry_pred) {
-                        if let Some(rv) = resolve_entry_ray_val(
-                            p, cfg, du, header, entry_pred, region_blocks, p.blocks[pb].phis[pi].args[ep],
+                        if let Some(rv) = resolve_entry_ray_val_all_lanes(
+                            p,
+                            analysis_st,
+                            emit_st,
+                            cfg,
+                            du,
+                            header,
+                            entry_pred,
+                            region_blocks,
+                            p.blocks[pb].phis[pi].args[ep],
                         ) {
+                            if p.blocks[pb].phis[pi].reg == reg && own_reg_init.is_none() {
+                                own_reg_init = Some(rv);
+                            }
+                            if !cand_ptrs.contains(&Some(cur)) {
+                                non_cand_inits.push(rv);
+                            }
                             inits.push(rv);
                         }
                     }
                     for (idx, &arg) in p.blocks[pb].phis[pi].args.iter().enumerate() {
                         if p.blocks[pb].preds[idx] != entry_pred {
-                            work.push(arg);
+                            work.push_back(arg);
                         }
                     }
                 } else {
                     for &arg in &p.blocks[pb].phis[pi].args {
-                        work.push(arg);
+                        work.push_back(arg);
                     }
                 }
             }
@@ -7354,7 +9142,7 @@ fn classify_live_out(
                 match inst.name() {
                     "v_mov_b32" | "s_mov_b32" => {
                         if let Some(src) = real_src_reads(p, inst).into_iter().next() {
-                            work.push(src);
+                            work.push_back(src);
                         } else {
                             leaves.push(cur);
                         }
@@ -7368,7 +9156,7 @@ fn classify_live_out(
                         let mut pushed = false;
                         for op in vf.src.iter().take(2) {
                             if let Some(RayVal::Value(rv)) = operand_ray_val(inst, op) {
-                                work.push(rv);
+                                work.push_back(rv);
                                 pushed = true;
                             }
                         }
@@ -7383,7 +9171,33 @@ fn classify_live_out(
         }
     }
 
-    let init = inits.first().copied().unwrap_or(RayVal::Const(0));
+    let direct_header_init = if own_reg_init.is_none() {
+        p.blocks[header]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == reg)
+            .and_then(|hphi| {
+                let ep = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred)?;
+                resolve_entry_ray_val_all_lanes(
+                    p,
+                    analysis_st,
+                    emit_st,
+                    cfg,
+                    du,
+                    header,
+                    entry_pred,
+                    region_blocks,
+                    hphi.args[ep],
+                )
+            })
+    } else {
+        None
+    };
+    let init = own_reg_init
+        .or(direct_header_init)
+        .or_else(|| non_cand_inits.first().copied())
+        .or_else(|| inits.first().copied())
+        .unwrap_or(RayVal::Const(0));
 
     // Check against known hit attributes!
     if leaves.contains(&hit_t) || tmax_phis.contains(&v) {
@@ -7602,7 +9416,14 @@ fn is_iter_overflow(
             }
         }
     }
-    if leaves.is_empty() && !cndmasks.is_empty() && inits.iter().all(|iv| matches!(iv, RayVal::Const(0))) {
+    if leaves.is_empty()
+        && !cndmasks.is_empty()
+        && inits.iter().all(|iv| match *iv {
+            RayVal::Const(0) => true,
+            RayVal::Value(iv_v) => value_const_u32(p, du, iv_v) == Some(0),
+            _ => false,
+        })
+    {
         let all_iter_cap = cndmasks.iter().all(|&cm| {
             let Some(Def::Inst(b, ii, _)) = du.def.get(&cm).copied() else {
                 return false;
@@ -7641,7 +9462,7 @@ fn verify_post_loop_consumers(
     cfg: &Cfg,
     loop_idx: &LoopIndex,
     du: &DefUse,
-    meets: &mut crate::structure::Meets,
+    meets: &mut crate::structure::FastMeets,
     queries: &[PostQueryInfo<'_>],
     all_skipped: &HashSet<usize>,
 ) -> Result<(HashMap<Site, AttrLoad>, HashSet<Site>), (Vec<usize>, String)> {
@@ -7663,8 +9484,30 @@ fn verify_post_loop_consumers(
 
     // Forward-propagate `inst_ptr_map` and `tri_ptr_map` through phis, moves, cndmasks,
     // and guarded tied-dst overwrites outside `all_skipped` (e.g. `WithFar` merges & exec-flips).
-    propagate_ptr_provenance(p, st, du, all_skipped, &mut inst_ptr_map);
-    propagate_ptr_provenance(p, st, du, all_skipped, &mut tri_ptr_map);
+    let inst_ptr_seeds: HashSet<Value> = inst_ptr_map.keys().copied().collect();
+    let tri_ptr_seeds: HashSet<Value> = tri_ptr_map.keys().copied().collect();
+    propagate_ptr_provenance(
+        p,
+        st,
+        cfg,
+        loop_idx,
+        du,
+        meets,
+        all_skipped,
+        &inst_ptr_seeds,
+        &mut inst_ptr_map,
+    );
+    propagate_ptr_provenance(
+        p,
+        st,
+        cfg,
+        loop_idx,
+        du,
+        meets,
+        all_skipped,
+        &tri_ptr_seeds,
+        &mut tri_ptr_map,
+    );
 
     // Pass 1: find all post-loop `inst+60` (`BLAS_BASE_SHR8`) loads.
     let mut blas_base_loads: HashMap<Value, (Site, BTreeSet<usize>)> = HashMap::new();
@@ -7692,17 +9535,25 @@ fn verify_post_loop_consumers(
 
     // Collect every site reachable forward from `inst_ptr_map`, `tri_ptr_map`, or `blas_base_loads`.
     let mut ptr_consumer_loads: Vec<(Site, BTreeSet<usize>, Value)> = Vec::new();
-    for (is_tri, map) in [(false, &inst_ptr_map), (true, &tri_ptr_map)] {
+    for (is_tri, map, seeds) in [
+        (false, &inst_ptr_map, &inst_ptr_seeds),
+        (true, &tri_ptr_map, &tri_ptr_seeds),
+    ] {
         let _ = is_tri;
         let map_keys: HashSet<Value> = map.keys().copied().collect();
         for (&pv, qs) in map {
             // Check every direct/transitive non-copy use of `pv` outside `all_skipped`!
             let mut work = vec![pv];
             let mut seen = HashSet::new();
+            // Values produced by guarded constant miss-clears (`v_mov_b32 v, 0/-1` under guard `gd`):
+            // carry BVH pointer taint ONLY on `!gd` lanes (where tied-dst `old` survives).
+            let mut guarded_clear_neg: HashMap<Value, (usize, crate::structure::Bool)> =
+                HashMap::new();
             while let Some(cur) = work.pop() {
                 if !seen.insert(cur) {
                     continue;
                 }
+                let cur_clear_neg = guarded_clear_neg.get(&cur).copied();
                 for u in du.uses.get(&cur).into_iter().flatten() {
                     match *u {
                         Use::Phi(pb, pi, pred_idx) => {
@@ -7712,6 +9563,33 @@ fn verify_post_loop_consumers(
                             // Prune dead `if_pred` arm crossing `else_blk -> merge`!
                             if is_dead_else_flip_edge(p, du, cur, pb, pred_idx, map) {
                                 continue;
+                            }
+                            let pred = p.blocks[pb].preds[pred_idx];
+                            if !seeds.contains(&cur)
+                                && (is_phi_taint_infeasible_on_edge(
+                                    p, st, cfg, loop_idx, du, cur, pred, pb, &map_keys, meets,
+                                ) || is_phi_taint_infeasible_on_edge(
+                                    p, st, cfg, loop_idx, du, cur, pred, pb, &seen, meets,
+                                ))
+                            {
+                                continue;
+                            }
+                            if let Some((def_b, gd)) = cur_clear_neg {
+                                let edge = edge_conditions(st, pred, pb);
+                                if cfg.dominates(def_b, pred)
+                                    && cfg.rpo[def_b] <= cfg.rpo[pred]
+                                    && bool_valid_forward(st, cfg, du, loop_idx, gd, def_b, pred)
+                                    && !edge.is_empty()
+                                    && edge.iter().all(|&(ev, _)| {
+                                        bool_valid_forward(st, cfg, du, loop_idx, ev, def_b, pred)
+                                    })
+                                {
+                                    let mut terms = edge;
+                                    terms.push((gd, false));
+                                    if !st.bools.meet_fast(&terms, 2048, meets) {
+                                        continue;
+                                    }
+                                }
                             }
                             let phi_v = p.blocks[pb].phis[pi].value;
                             if inst_ptr_map.contains_key(&phi_v) || tri_ptr_map.contains_key(&phi_v) {
@@ -7725,7 +9603,69 @@ fn verify_post_loop_consumers(
                             }
                             let uinst = &p.blocks[ub].insts[ui];
                             if !real_src_reads(p, uinst).contains(&cur) {
+                                // Guarded constant miss-clear (`v_mov_b32 v_off, 0 / -1` under
+                                // partial EXEC) preserves tied-dst `old` (`cur`) on `!guard` hit
+                                // lanes while writing a non-pointer sentinel on `guard` miss lanes.
+                                let eff_gd = st.guards[ub][ui].or_else(|| {
+                                    (parts.st.guards[ub][ui].is_some()
+                                        && st.reach[ub] != crate::structure::Bool::TRUE)
+                                        .then_some(st.reach[ub])
+                                });
+                                if uinst.name() == "v_mov_b32"
+                                    && matches!(inst_const_u32(uinst), Some(0 | 0xFFFF_FFFF))
+                                    && let Some(gd) = eff_gd
+                                    && let Some(&(dst_reg @ Reg::V(_), w)) = uinst.writes.first()
+                                    && uinst.read(dst_reg) == Some(cur)
+                                    && !is_phi_taint_infeasible_at(
+                                        p,
+                                        st,
+                                        cfg,
+                                        loop_idx,
+                                        du,
+                                        cur,
+                                        ub,
+                                        Some((gd, false)),
+                                        &map_keys,
+                                        meets,
+                                    )
+                                    && !is_phi_taint_infeasible_at(
+                                        p,
+                                        st,
+                                        cfg,
+                                        loop_idx,
+                                        du,
+                                        cur,
+                                        ub,
+                                        Some((gd, false)),
+                                        &seen,
+                                        meets,
+                                    )
+                                {
+                                    guarded_clear_neg.insert(w, (ub, gd));
+                                    if !inst_ptr_map.contains_key(&w)
+                                        && !tri_ptr_map.contains_key(&w)
+                                    {
+                                        work.push(w);
+                                    }
+                                }
                                 continue;
+                            }
+                            if let Some((def_b, gd)) = cur_clear_neg
+                                && cfg.dominates(def_b, ub)
+                                && cfg.rpo[def_b] <= cfg.rpo[ub]
+                                && bool_valid_forward(st, cfg, du, loop_idx, gd, def_b, ub)
+                            {
+                                let mut terms = Vec::with_capacity(3);
+                                if st.reach[ub] != crate::structure::Bool::TRUE {
+                                    terms.push((st.reach[ub], true));
+                                }
+                                if let Some(ug) = st.guards[ub][ui] {
+                                    terms.push((ug, true));
+                                }
+                                terms.push((gd, false));
+                                if !st.bools.meet_fast(&terms, 2048, meets) {
+                                    continue;
+                                }
                             }
                             // BDD-exact dead-arm check: if `cur` is a phi whose tainted incoming arms
                             // are ALL BDD-infeasible at `(ub, ui)` (e.g. `else` body reading a VGPR
@@ -7904,6 +9844,13 @@ fn verify_post_loop_consumers(
                                 }
                             }
                         }
+                        if cur != *bv
+                            && is_phi_taint_infeasible_on_edge(
+                                p, st, cfg, loop_idx, du, cur, pred, pb, &seen, meets,
+                            )
+                        {
+                            continue;
+                        }
                         let pv = p.blocks[pb].phis[pi].value;
                         if seen.insert(pv) {
                             work.push(pv);
@@ -8003,6 +9950,7 @@ fn verify_post_loop_consumers(
         let Some((fields, load_qs, blas_sites_used)) = classify_bvh_global_load(
             p,
             st,
+            Some(parts.st),
             cfg,
             loop_idx,
             du,
@@ -8131,68 +10079,213 @@ fn is_dead_else_flip_edge(
 
 /// Propagates `CommittedInstPtr` / `CommittedTriPtr` provenance through phis, moves, selects,
 /// and guarded partial-EXEC tied-dst overwrites (where `!guard` lanes retain the original pointer).
+#[allow(clippy::too_many_arguments)]
 fn propagate_ptr_provenance(
     p: &Program,
     st: &crate::structure::Structured,
+    cfg: &Cfg,
+    loop_idx: &LoopIndex,
     du: &DefUse,
+    meets: &mut crate::structure::FastMeets,
     all_skipped: &HashSet<usize>,
+    seeds: &HashSet<Value>,
     map: &mut HashMap<Value, BTreeSet<usize>>,
 ) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let snapshot: Vec<(Value, BTreeSet<usize>)> =
-            map.iter().map(|(&k, v)| (k, v.clone())).collect();
-        for (v, qs) in snapshot {
-            for u in du.uses.get(&v).into_iter().flatten() {
-                match *u {
-                    Use::Phi(pb, pi, pred_idx) if !all_skipped.contains(&pb) => {
-                        if is_dead_else_flip_edge(p, du, v, pb, pred_idx, map) {
-                            continue;
+    let mut map_keys: HashSet<Value> = map.keys().copied().collect();
+    let mut work: VecDeque<Value> = map.keys().copied().collect();
+    let mut in_work: HashSet<Value> = map_keys.clone();
+    // Uses pruned as dead/infeasible; rechecked only after `work` drains if `map_keys` grew.
+    let mut pruned: Vec<(Value, Use)> = Vec::new();
+    let mut pruned_set: HashSet<(Value, Use)> = HashSet::new();
+    let mut last_recheck_keys = map_keys.len();
+
+    let step_use = |v: Value,
+                        u: Use,
+                        map: &mut HashMap<Value, BTreeSet<usize>>,
+                        map_keys: &mut HashSet<Value>,
+                        work: &mut VecDeque<Value>,
+                        in_work: &mut HashSet<Value>,
+                        pruned: &mut Vec<(Value, Use)>,
+                        pruned_set: &mut HashSet<(Value, Use)>,
+                        meets: &mut crate::structure::FastMeets|
+     -> bool {
+        let Some(qs) = map.get(&v).cloned() else {
+            return false;
+        };
+        match u {
+            Use::Phi(pb, pi, pred_idx) if !all_skipped.contains(&pb) => {
+                let pv = p.blocks[pb].phis[pi].value;
+                if map.get(&pv).is_some_and(|e| qs.is_subset(e)) {
+                    return false;
+                }
+                if is_dead_else_flip_edge(p, du, v, pb, pred_idx, map) {
+                    if pruned_set.insert((v, u)) {
+                        pruned.push((v, u));
+                    }
+                    return false;
+                }
+                let pred = p.blocks[pb].preds[pred_idx];
+                if !seeds.contains(&v)
+                    && is_phi_taint_infeasible_on_edge(
+                        p, st, cfg, loop_idx, du, v, pred, pb, map_keys, meets,
+                    )
+                {
+                    if pruned_set.insert((v, u)) {
+                        pruned.push((v, u));
+                    }
+                    return false;
+                }
+                let entry = map.entry(pv).or_default();
+                let before = entry.len();
+                entry.extend(&qs);
+                if entry.len() > before {
+                    map_keys.insert(pv);
+                    if in_work.insert(pv) {
+                        work.push_back(pv);
+                    }
+                    return true;
+                }
+                false
+            }
+            Use::Inst(ub, ui) if !all_skipped.contains(&ub) => {
+                let inst = &p.blocks[ub].insts[ui];
+                let direct_copy = matches!(inst.name(), "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32")
+                    && real_src_reads(p, inst).contains(&v);
+                if direct_copy {
+                    if let Some(&(_, w)) = inst.writes.first() {
+                        if map.get(&w).is_some_and(|e| qs.is_subset(e)) {
+                            return false;
                         }
-                        let pv = p.blocks[pb].phis[pi].value;
-                        let entry = map.entry(pv).or_default();
+                        if !seeds.contains(&v)
+                            && is_phi_taint_infeasible_at(
+                                p,
+                                st,
+                                cfg,
+                                loop_idx,
+                                du,
+                                v,
+                                ub,
+                                st.guards[ub][ui].map(|g| (g, true)),
+                                map_keys,
+                                meets,
+                            )
+                        {
+                            if pruned_set.insert((v, u)) {
+                                pruned.push((v, u));
+                            }
+                            return false;
+                        }
+                        let entry = map.entry(w).or_default();
                         let before = entry.len();
                         entry.extend(&qs);
                         if entry.len() > before {
-                            changed = true;
+                            map_keys.insert(w);
+                            if in_work.insert(w) {
+                                work.push_back(w);
+                            }
+                            return true;
                         }
                     }
-                    Use::Inst(ub, ui) if !all_skipped.contains(&ub) => {
-                        let inst = &p.blocks[ub].insts[ui];
-                        let direct_copy = matches!(inst.name(), "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32")
-                            && real_src_reads(p, inst).contains(&v);
-                        if direct_copy {
-                            if let Some(&(_, w)) = inst.writes.first() {
-                                let entry = map.entry(w).or_default();
-                                let before = entry.len();
-                                entry.extend(&qs);
-                                if entry.len() > before {
-                                    changed = true;
-                                }
-                            }
-                        } else if st.guards[ub][ui].is_some()
-                            && inst.name() == "v_mov_b32"
-                            && matches!(inst_const_u32(inst), Some(0 | 0xFFFF_FFFF))
+                    false
+                } else if let Some(gd) = st.guards[ub][ui]
+                    && inst.name() == "v_mov_b32"
+                    && matches!(inst_const_u32(inst), Some(0 | 0xFFFF_FFFF))
+                {
+                    let any_new = inst.writes.iter().any(|&(dst_reg, w)| {
+                        matches!(dst_reg, Reg::V(_))
+                            && inst.reads.iter().any(|&(rr, rv)| rr == dst_reg && rv == v)
+                            && !map.get(&w).is_some_and(|e| qs.is_subset(e))
+                    });
+                    if !any_new {
+                        return false;
+                    }
+                    if !seeds.contains(&v)
+                        && is_phi_taint_infeasible_at(
+                            p,
+                            st,
+                            cfg,
+                            loop_idx,
+                            du,
+                            v,
+                            ub,
+                            Some((gd, false)),
+                            map_keys,
+                            meets,
+                        )
+                    {
+                        if pruned_set.insert((v, u)) {
+                            pruned.push((v, u));
+                        }
+                        return false;
+                    }
+                    let mut grew = false;
+                    // Guarded constant miss-clear (`if (miss) v = 0`) keeps `v` on `!guard` (hit) lanes.
+                    for &(dst_reg, w) in &inst.writes {
+                        if matches!(dst_reg, Reg::V(_))
+                            && inst.reads.iter().any(|&(rr, rv)| rr == dst_reg && rv == v)
                         {
-                            // Guarded constant miss-clear (`if (miss) v = 0`) keeps `v` on `!guard` (hit) lanes.
-                            for &(dst_reg, w) in &inst.writes {
-                                if matches!(dst_reg, Reg::V(_))
-                                    && inst.reads.iter().any(|&(rr, rv)| rr == dst_reg && rv == v)
-                                {
-                                    let entry = map.entry(w).or_default();
-                                    let before = entry.len();
-                                    entry.extend(&qs);
-                                    if entry.len() > before {
-                                        changed = true;
-                                    }
+                            let entry = map.entry(w).or_default();
+                            let before = entry.len();
+                            entry.extend(&qs);
+                            if entry.len() > before {
+                                map_keys.insert(w);
+                                if in_work.insert(w) {
+                                    work.push_back(w);
                                 }
+                                grew = true;
                             }
                         }
                     }
-                    _ => {}
+                    grew
+                } else {
+                    false
                 }
             }
+            _ => false,
+        }
+    };
+
+    loop {
+        while let Some(v) = work.pop_front() {
+            in_work.remove(&v);
+            for &u in du.uses.get(&v).into_iter().flatten() {
+                step_use(
+                    v,
+                    u,
+                    map,
+                    &mut map_keys,
+                    &mut work,
+                    &mut in_work,
+                    &mut pruned,
+                    &mut pruned_set,
+                    meets,
+                );
+            }
+        }
+        if pruned.is_empty() || map_keys.len() == last_recheck_keys {
+            break;
+        }
+        last_recheck_keys = map_keys.len();
+        let old_pruned = std::mem::take(&mut pruned);
+        pruned_set.clear();
+        let mut reopened = false;
+        for (v, u) in old_pruned {
+            if step_use(
+                v,
+                u,
+                map,
+                &mut map_keys,
+                &mut work,
+                &mut in_work,
+                &mut pruned,
+                &mut pruned_set,
+                meets,
+            ) {
+                reopened = true;
+            }
+        }
+        if !reopened {
+            break;
         }
     }
 }
@@ -8393,8 +10486,11 @@ fn find_merged_selector(
 
 /// Resolves the pre-loop entry value of a VGPR `reg` known to be observed only on
 /// inactive lanes (`!header_active`) that never modify `reg` inside `region_blocks`.
+#[allow(clippy::too_many_arguments)]
 fn resolve_inactive_vgpr_init(
     p: &Program,
+    analysis_st: &crate::structure::Structured,
+    emit_st: &crate::structure::Structured,
     cfg: &Cfg,
     du: &DefUse,
     header: usize,
@@ -8403,24 +10499,36 @@ fn resolve_inactive_vgpr_init(
     v: Value,
     reg: Reg,
 ) -> Option<RayVal> {
+    let v_blk = du.def_block(v);
+    let dominates_v = |rv: RayVal| -> bool {
+        match rv {
+            RayVal::Const(_) => true,
+            RayVal::Value(iv) => match (du.def_block(iv), v_blk) {
+                (Some(db), Some(vb)) => cfg.dominates(db, vb),
+                _ => true,
+            },
+        }
+    };
     if let Some(hphi) = p.blocks[header].phis.iter().find(|phi| phi.reg == reg) {
         if let Some(ep) = p.blocks[header].preds.iter().position(|&pr| pr == entry_pred) {
-            if let Some(rv) = resolve_entry_ray_val(
+            if let Some(rv) = resolve_entry_ray_val_all_lanes(
                 p,
+                analysis_st,
+                emit_st,
                 cfg,
                 du,
                 header,
                 entry_pred,
                 region_blocks,
                 hphi.args[ep],
-            ) {
+            ) && dominates_v(rv)
+            {
                 return Some(rv);
             }
         }
     }
-    // Fallback when `header` has no phi for `reg` (non-loop-carried VGPR overwritten
-    // inside `region_blocks` on active lanes only): trace phis and tied-dst `old` reads
-    // of `reg` back to a unique dominating pre-loop value.
+    // Fallback when `header` has no phi for `reg` (or entry_pred def does not dominate `v`):
+    // trace phis and tied-dst `old` reads of `reg` back to a unique dominating pre-loop value.
     let mut work = vec![v];
     let mut seen = HashSet::new();
     let mut init: Option<RayVal> = None;
@@ -8428,11 +10536,21 @@ fn resolve_inactive_vgpr_init(
         if !seen.insert(cur) {
             continue;
         }
-        let Some(db) = du.def_block(cur) else {
-            return None;
-        };
-        if !region_blocks.contains(&db) {
-            let rv = resolve_entry_ray_val(p, cfg, du, header, entry_pred, region_blocks, cur)?;
+        if !du.def_block(cur).is_some_and(|db| region_blocks.contains(&db)) {
+            let rv = resolve_entry_ray_val_all_lanes(
+                p,
+                analysis_st,
+                emit_st,
+                cfg,
+                du,
+                header,
+                entry_pred,
+                region_blocks,
+                cur,
+            )?;
+            if !dominates_v(rv) {
+                return None;
+            }
             match init {
                 None => init = Some(rv),
                 Some(prev) if prev == rv => {}
@@ -9302,9 +11420,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // Guard against NaN or inverted rays (`t_min <= t_max` and every ray component ordered)
-        // so degenerate lanes skip `TraceRayInline` instead of hitting DXR 1.1 undefined behavior.
-        let mut ray_valid = self.s.m.cmp(header_blk, pred::OLE, t_min, t_max);
+        // Guard against NaN, inverted, or zero-length rays (`t_min < t_max` and every ray
+        // component ordered) matching the console's half-open `[t_min, t_max)` triangle hit
+        // test so zero-length rays (`t_min == t_max`) skip `TraceRayInline` instead of
+        // falsely self-hitting under DXR 1.1's closed `[t_min, t_max]` interval.
+        let mut ray_valid = self.s.m.cmp(header_blk, pred::OLT, t_min, t_max);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(header_blk, pred::ORD, v, v);
             ray_valid = self.s.m.bin(header_blk, Bin::And, ray_valid, ordered);
@@ -10288,7 +12408,7 @@ mod tests {
         let loops = cfg.natural_loops(&p);
         let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
         let st = crate::structure::structure(&p).expect("trivial single-block CFG must structure");
-        let mut meets = crate::structure::Meets::default();
+        let mut meets = crate::structure::FastMeets::default();
 
         let mut tri_map: HashMap<Value, BTreeSet<usize>> = HashMap::new();
         tri_map.insert(v_tri, std::iter::once(0).collect());
@@ -10487,7 +12607,7 @@ mod tests {
         let loops = cfg.natural_loops(&p);
         let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
         let st = crate::structure::structure(&p).expect("single-block CFG must structure");
-        let mut meets = crate::structure::Meets::default();
+        let mut meets = crate::structure::FastMeets::default();
 
         let mut tlas_loads = HashSet::new();
         tlas_loads.insert((0, 0));
@@ -10509,6 +12629,7 @@ mod tests {
         let (fields, qs, blas_used) = classify_bvh_global_load(
             &p,
             &st,
+            None,
             &cfg,
             &loop_idx,
             &du,
@@ -10727,7 +12848,7 @@ mod tests {
         let mut st = crate::structure::structure(&p).expect("2-block CFG must structure");
         // Mark i5 (v_add_f32) as partial-EXEC guarded so its tied-dst old (`v_tri`) survives on !guard lanes.
         st.guards[0][5] = Some(Bool::TRUE);
-        let mut meets = crate::structure::Meets::default();
+        let mut meets = crate::structure::FastMeets::default();
 
         let mut tlas_loads = HashSet::new();
         tlas_loads.insert((0, 0));
@@ -10741,6 +12862,7 @@ mod tests {
         let (fields, qs, blas_used) = classify_bvh_global_load(
             &p,
             &st,
+            None,
             &cfg,
             &loop_idx,
             &du,
@@ -10869,7 +12991,7 @@ mod tests {
         let mut st = crate::structure::structure(&p).expect("1-block CFG must structure");
         st.guards[0][2] = Some(Bool::FALSE);
         st.guards[0][3] = Some(Bool::FALSE);
-        let mut meets = crate::structure::Meets::default();
+        let mut meets = crate::structure::FastMeets::default();
 
         let cb_set: HashSet<usize> = std::iter::once(0).collect();
         let cb_attr_loads: HashMap<Site, AttrLoad> = HashMap::new();
@@ -11010,14 +13132,998 @@ mod tests {
             "resolve_entry_ray_val intentionally extracts the entry-edge initializer"
         );
         assert_eq!(
-            resolve_loop_invariant_val(&p, &st, &cfg, &du, 1, &region_blocks, v_acc_phi),
+            resolve_loop_invariant_val(&p, &st, &st, &cfg, &du, 1, &region_blocks, v_acc_phi),
             None,
             "resolve_loop_invariant_val MUST reject mutated loop-carried accumulator header phi"
         );
         assert_eq!(
-            resolve_loop_invariant_val(&p, &st, &cfg, &du, 1, &region_blocks, v_inv_phi),
+            resolve_loop_invariant_val(&p, &st, &st, &cfg, &du, 1, &region_blocks, v_inv_phi),
             Some(RayVal::Const(42)),
             "resolve_loop_invariant_val must still accept truly loop-invariant header phi"
+        );
+    }
+
+    #[test]
+    fn hwrt5_5_guarded_v_mov_const_preserved_for_all_lanes() {
+        use crate::gfx10::{Encoding, Instruction, Valu};
+        use crate::ir::{Block, Exit, Phi};
+
+        let v_near_tri = Value(0);
+        let v_cleared_tri = Value(1);
+        let v_loop_phi = Value(2);
+
+        let i0_clear = Inst {
+            machine: Instruction::new(0, Encoding::Vop1, 0x001, Vec::new()), // v_mov_b32 v1, 0
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 1, dwords: 1 }),
+                src: vec![Operand::Literal(0)],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(1), v_near_tri)],
+            writes: vec![(Reg::V(1), v_cleared_tri)],
+        };
+
+        let p = Program {
+            wave64: false,
+            vgprs: 4,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: vec![i0_clear],
+                    exit: Exit::Jump(1),
+                },
+                Block {
+                    offset: 16,
+                    preds: vec![0, 1],
+                    phis: vec![Phi {
+                        reg: Reg::V(1),
+                        value: v_loop_phi,
+                        args: vec![v_cleared_tri, v_loop_phi],
+                    }],
+                    insts: Vec::new(),
+                    exit: Exit::Branch {
+                        taken: 2,
+                        not_taken: 1,
+                    },
+                },
+                Block {
+                    offset: 32,
+                    preds: vec![1],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+            ],
+            inputs: vec![(Reg::V(1), v_near_tri)],
+        };
+
+        let du = DefUse::build(&p);
+        let cfg = Cfg::build(&p);
+        let st = crate::structure::structure(&p).expect("CFG must structure");
+        let mut emit_st = st.clone();
+        emit_st.guards[0][0] = Some(Bool::FALSE); // Guarded in emit_st only (paired Near+Far).
+        let region_blocks: HashSet<usize> = std::iter::once(1).collect();
+
+        assert_eq!(
+            resolve_entry_ray_val_all_lanes(&p, &st, &emit_st, &cfg, &du, 1, 0, &region_blocks, v_loop_phi),
+            Some(RayVal::Value(v_cleared_tri)),
+            "guarded v_mov_b32 v1, 0 MUST NOT fold to Const(0) so inactive Near-hit lanes keep v_near_tri"
+        );
+        assert_eq!(
+            resolve_loop_invariant_val(&p, &st, &emit_st, &cfg, &du, 1, &region_blocks, v_loop_phi),
+            Some(RayVal::Value(v_cleared_tri)),
+            "resolve_loop_invariant_val must also preserve guarded pre-loop v_mov_b32 as Value"
+        );
+    }
+
+    #[test]
+    fn hwrt5_5_classify_live_out_picks_own_reg_header_init_over_cand_ptr() {
+        use crate::gfx10::{Encoding, Instruction, Valu};
+        use crate::ir::{Block, Exit, Phi};
+
+        // v1 = CommittedInstPtr (pre-loop Near inst_ptr = Value(0))
+        // v2 = cand_inst_ptr (pre-loop Far root scratch = Value(1))
+        // Inside header B1: v1_upd = v_cndmask_b32(v1_phi, v2_phi, commit)
+        let v_near_inst = Value(0);
+        let v_far_scratch = Value(1);
+        let s_commit = Value(2);
+        let v_inst_phi = Value(3);
+        let v_cand_phi = Value(4);
+        let v_inst_upd = Value(5);
+        let v_hit_t = Value(6);
+
+        let i_cnd = Inst {
+            machine: Instruction::new(16, Encoding::Vop2, 0x001, Vec::new()), // v_cndmask_b32
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 1, dwords: 1 }),
+                src: vec![
+                    Operand::Vector { reg: 1, dwords: 1 },
+                    Operand::Vector { reg: 2, dwords: 1 },
+                    Operand::Scalar { code: 0, dwords: 1 },
+                ],
+                ..Valu::default()
+            }),
+            reads: vec![
+                (Reg::V(1), v_inst_phi),
+                (Reg::V(2), v_cand_phi),
+                (Reg::S(0), s_commit),
+            ],
+            writes: vec![(Reg::V(1), v_inst_upd)],
+        };
+
+        let p = Program {
+            wave64: false,
+            vgprs: 4,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(1),
+                },
+                Block {
+                    offset: 16,
+                    preds: vec![0, 1],
+                    phis: vec![
+                        Phi {
+                            reg: Reg::V(1),
+                            value: v_inst_phi,
+                            args: vec![v_near_inst, v_inst_upd],
+                        },
+                        Phi {
+                            reg: Reg::V(2),
+                            value: v_cand_phi,
+                            args: vec![v_far_scratch, v_cand_phi],
+                        },
+                    ],
+                    insts: vec![i_cnd],
+                    exit: Exit::Branch {
+                        taken: 2,
+                        not_taken: 1,
+                    },
+                },
+                Block {
+                    offset: 32,
+                    preds: vec![1],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+            ],
+            inputs: vec![
+                (Reg::V(1), v_near_inst),
+                (Reg::V(2), v_far_scratch),
+                (Reg::S(0), s_commit),
+                (Reg::V(3), v_hit_t),
+            ],
+        };
+
+        let du = DefUse::build(&p);
+        let cfg = Cfg::build(&p);
+        let st = crate::structure::structure(&p).expect("CFG must structure");
+        let region_blocks: HashSet<usize> = std::iter::once(1).collect();
+        let region = BvhRegion {
+            outer: NatLoop {
+                header: 1,
+                blocks: std::iter::once(1).collect(),
+                entries: vec![0],
+                exits: vec![2],
+                latches: vec![1],
+            },
+            inner: None,
+            bvh_sites: Vec::new(),
+        };
+        let cb = Callback {
+            entry: 1,
+            end: 1,
+            blocks: vec![1],
+            end_stop: 0,
+            inline_ff_min_t: None,
+            cand_ray_t: None,
+            cand_bary_u: None,
+            cand_bary_v: None,
+            cand_front_face: None,
+            cand_inst_ptr: Some(v_cand_phi),
+            cand_tri_ptr: None,
+            committed_ray_t_phi: None,
+            committed_front_face_phi: None,
+            needs_instance_waterfall: false,
+            commit_cond: CommitCond::NeConst { val: s_commit, target: 0 },
+            abort_on_commit: false,
+            accums: Vec::new(),
+            seeded_consts: Vec::new(),
+        };
+        let empty = HashSet::new();
+        let kind = classify_live_out(
+            &p,
+            &st,
+            &st,
+            &cfg,
+            &du,
+            &region,
+            &region_blocks,
+            1,
+            0,
+            v_inst_upd,
+            Reg::V(1),
+            v_hit_t,
+            None,
+            None,
+            None,
+            &empty,
+            Some(&cb),
+            true,
+            &[],
+            &empty,
+            &empty,
+        );
+        assert_eq!(
+            kind,
+            Some(LiveOutKind::CommittedInstPtr {
+                init: RayVal::Value(v_near_inst),
+            }),
+            "CommittedInstPtr MUST pick v1's own header init (v_near_inst), never cand_inst_ptr's v_far_scratch"
+        );
+    }
+
+    #[test]
+    fn hwrt5_5_emit_st_guarded_tied_old_stays_live_not_dead_scratch() {
+        use crate::gfx10::{Encoding, Instruction, Valu};
+        use crate::ir::{Block, Exit, Phi};
+
+        // B0 -> B1 (region) -> B2 (post-region guarded write in emit_st) -> B3 (sink).
+        // Inside B1, v1 carries pre-loop v_near_tmax; in B2, v1 = v_mov_b32(v_far_tmax)
+        // with tied-dst old = v1_loop_phi, unguarded in analysis_st but guarded in emit_st.
+        let v_near_tmax = Value(0);
+        let v_far_tmax = Value(1);
+        let v_loop_phi = Value(2);
+        let v_post_sel = Value(3);
+        let v_sink_out = Value(4);
+
+        let b2_mov = Inst {
+            machine: Instruction::new(32, Encoding::Vop1, 0x001, Vec::new()), // v_mov_b32 v1, v2
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 1, dwords: 1 }),
+                src: vec![Operand::Vector { reg: 2, dwords: 1 }],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(2), v_far_tmax), (Reg::V(1), v_loop_phi)],
+            writes: vec![(Reg::V(1), v_post_sel)],
+        };
+        let b3_sink = Inst {
+            machine: Instruction::new(48, Encoding::Exp, 0, Vec::new()),
+            fields: Fields::Exp {
+                target: 0,
+                done: true,
+                compr: false,
+                vm: false,
+                src: [
+                    Some(Operand::Vector { reg: 1, dwords: 1 }),
+                    None,
+                    None,
+                    None,
+                ],
+            },
+            reads: vec![(Reg::V(1), v_post_sel)],
+            writes: vec![(Reg::V(3), v_sink_out)],
+        };
+
+        let p = Program {
+            wave64: false,
+            vgprs: 4,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(1),
+                },
+                Block {
+                    offset: 16,
+                    preds: vec![0, 1],
+                    phis: vec![Phi {
+                        reg: Reg::V(1),
+                        value: v_loop_phi,
+                        args: vec![v_near_tmax, v_loop_phi],
+                    }],
+                    insts: Vec::new(),
+                    exit: Exit::Branch {
+                        taken: 2,
+                        not_taken: 1,
+                    },
+                },
+                Block {
+                    offset: 32,
+                    preds: vec![1],
+                    phis: Vec::new(),
+                    insts: vec![b2_mov],
+                    exit: Exit::Jump(3),
+                },
+                Block {
+                    offset: 48,
+                    preds: vec![2],
+                    phis: Vec::new(),
+                    insts: vec![b3_sink],
+                    exit: Exit::End,
+                },
+            ],
+            inputs: vec![(Reg::V(1), v_near_tmax), (Reg::V(2), v_far_tmax)],
+        };
+
+        let du = DefUse::build(&p);
+        let cfg = Cfg::build(&p);
+        let loops = cfg.natural_loops(&p);
+        let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
+        let st = crate::structure::structure(&p).expect("CFG must structure");
+        let mut emit_st = st.clone();
+        emit_st.guards[2][0] = Some(Bool::FALSE); // Guarded in emit_st only!
+        let mut meets = crate::structure::FastMeets::default();
+        let region: HashSet<usize> = std::iter::once(1).collect();
+        let other_ignored: HashSet<usize> = HashSet::new();
+        let phi_mask_users: HashMap<Value, Vec<Value>> = HashMap::new();
+
+        let (real_out, tied_out, _, _) = live_outs_of_region(
+            &p,
+            &st,
+            &emit_st,
+            &cfg,
+            &loop_idx,
+            &du,
+            &phi_mask_users,
+            &mut meets,
+            1,
+            0,
+            &region,
+            &other_ignored,
+            &[],
+        );
+        assert!(
+            real_out.iter().any(|&(v, _)| v == v_loop_phi),
+            "tied-dst old of emit_st-guarded instruction MUST be real_live, not zeroed as DeadScratch"
+        );
+        assert!(
+            !tied_out.iter().any(|&(v, _)| v == v_loop_phi),
+            "v_loop_phi must NOT be classified into tied_out/DeadScratch"
+        );
+
+        // Also test two consecutive emit_st-guarded writes to V(1) in B2 (same block,
+        // non-TRUE st.reach[2]): with extra_roots=[v_post_sel2], the 2nd write pushes
+        // v_post_sel with old_ctx={blk:2, reach:TRUE, neg0:Some(gd)}, which MUST NOT
+        // trigger same_block_active on the 1st write and demote v_loop_phi!
+        let mut p2 = p.clone();
+        let v_post_sel2 = Value(5);
+        p2.blocks[2].insts.push(Inst {
+            machine: Instruction::new(36, Encoding::Vop1, 0x001, Vec::new()),
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 1, dwords: 1 }),
+                src: vec![Operand::Vector { reg: 2, dwords: 1 }],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(2), v_far_tmax), (Reg::V(1), v_post_sel)],
+            writes: vec![(Reg::V(1), v_post_sel2)],
+        });
+        p2.blocks[3].insts.clear();
+        let du2 = DefUse::build(&p2);
+        let cfg2 = Cfg::build(&p2);
+        let loops2 = cfg2.natural_loops(&p2);
+        let loop_idx2 = LoopIndex::build(p2.blocks.len(), &loops2);
+        let mut st2 = crate::structure::structure(&p2).expect("CFG must structure");
+        st2.reach[2] = Bool::FALSE;
+        let mut emit_st2 = st2.clone();
+        emit_st2.guards[2] = vec![Some(Bool::FALSE), Some(Bool::FALSE)];
+        let mut meets2 = crate::structure::FastMeets::default();
+        let (real_out2, tied_out2, _, _) = live_outs_of_region(
+            &p2,
+            &st2,
+            &emit_st2,
+            &cfg2,
+            &loop_idx2,
+            &du2,
+            &phi_mask_users,
+            &mut meets2,
+            1,
+            0,
+            &region,
+            &other_ignored,
+            &[(v_post_sel2, DemandCtx::TOP)],
+        );
+        assert!(
+            real_out2.iter().any(|&(v, _)| v == v_loop_phi),
+            "2nd emit_st-guarded write in same block MUST NOT demote 1st write's tied-dst old to DeadScratch"
+        );
+        assert!(
+            !tied_out2.iter().any(|&(v, _)| v == v_loop_phi),
+            "v_loop_phi must stay out of tied_out across chained same-block emit_st guards"
+        );
+    }
+
+    #[test]
+    fn hwrt5_5_guarded_neg1_clear_traces_instance_index_112() {
+        use crate::gfx10::{Cache, Encoding, Instruction, Valu};
+        use crate::ir::{Block, Exit};
+
+        // Mirrors Site 3 (+112) in ee98fc5f/fb8e97e0:
+        //   i0: s_load_dwordx2 tlas_lo/hi
+        //   i1: v_lshrrev_b32 v2, 3, v_inst_ptr
+        //   i2: v_lshlrev_b64 v[4:5], 6, v[2:3]
+        //   i3: v_mov_b32 v4, -1  (guarded miss-clear, tied old = v4 from i2)
+        //   i4: v_or_b32 v6, tlas_lo, 112
+        //   i5: v_add_nc_u32 v7, v6, v4
+        //   i6: global_load_dword v9, v[7:8], off
+        let v_inst_ptr = Value(0);
+        let s_tlas_lo = Value(1);
+        let s_tlas_hi = Value(2);
+        let v_shr3 = Value(3);
+        let v_zero = Value(4);
+        let v_off_lo = Value(5);
+        let v_off_hi = Value(6);
+        let v_cleared_lo = Value(7);
+        let v_tlas_112 = Value(8);
+        let v_addr_lo = Value(9);
+        let v_addr_hi = Value(10);
+        let v_loaded = Value(11);
+
+        let i0_tlas = Inst {
+            machine: Instruction::new(0, Encoding::Smem, 0x001, Vec::new()),
+            fields: Fields::Smem {
+                data: Some(Operand::Scalar { code: 4, dwords: 2 }),
+                base: Operand::Scalar { code: 0, dwords: 2 },
+                offset: 0,
+                soffset: Operand::Literal(0),
+                cache: Cache::default(),
+            },
+            reads: Vec::new(),
+            writes: vec![(Reg::S(4), s_tlas_lo), (Reg::S(5), s_tlas_hi)],
+        };
+        let i1_shr3 = Inst {
+            machine: Instruction::new(4, Encoding::Vop2, 0x016, Vec::new()), // v_lshrrev_b32
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 2, dwords: 1 }),
+                src: vec![Operand::Literal(3), Operand::Vector { reg: 1, dwords: 1 }],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(1), v_inst_ptr)],
+            writes: vec![(Reg::V(2), v_shr3)],
+        };
+        let i2_shl6 = Inst {
+            machine: Instruction::new(8, Encoding::Vop3, 0x2ff, Vec::new()), // v_lshlrev_b64
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 4, dwords: 2 }),
+                src: vec![Operand::Literal(6), Operand::Vector { reg: 2, dwords: 2 }],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(2), v_shr3), (Reg::V(3), v_zero)],
+            writes: vec![(Reg::V(4), v_off_lo), (Reg::V(5), v_off_hi)],
+        };
+        let i3_clear_neg1 = Inst {
+            machine: Instruction::new(12, Encoding::Vop1, 0x001, Vec::new()), // v_mov_b32 v4, -1
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 4, dwords: 1 }),
+                src: vec![Operand::Literal(0xFFFF_FFFF)],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(4), v_off_lo)],
+            writes: vec![(Reg::V(4), v_cleared_lo)],
+        };
+        let i4_or112 = Inst {
+            machine: Instruction::new(16, Encoding::Vop2, 0x01c, Vec::new()), // v_or_b32
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 6, dwords: 1 }),
+                src: vec![Operand::Scalar { code: 4, dwords: 1 }, Operand::Literal(112)],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::S(4), s_tlas_lo)],
+            writes: vec![(Reg::V(6), v_tlas_112)],
+        };
+        let i5_add = Inst {
+            machine: Instruction::new(20, Encoding::Vop2, 0x025, Vec::new()), // v_add_nc_u32
+            fields: Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 7, dwords: 1 }),
+                src: vec![
+                    Operand::Vector { reg: 6, dwords: 1 },
+                    Operand::Vector { reg: 4, dwords: 1 },
+                ],
+                ..Valu::default()
+            }),
+            reads: vec![(Reg::V(6), v_tlas_112), (Reg::V(4), v_cleared_lo)],
+            writes: vec![(Reg::V(7), v_addr_lo)],
+        };
+        let i6_load = Inst {
+            machine: Instruction::new(24, Encoding::Global, 0x00c, Vec::new()), // global_load_dword
+            fields: Fields::Flat {
+                dst: Some(Operand::Vector { reg: 9, dwords: 1 }),
+                addr: Some(Operand::Vector { reg: 7, dwords: 2 }),
+                saddr: None,
+                data: None,
+                offset: 0,
+                lds: false,
+                cache: Cache::default(),
+            },
+            reads: vec![(Reg::V(7), v_addr_lo), (Reg::V(8), v_addr_hi)],
+            writes: vec![(Reg::V(9), v_loaded)],
+        };
+
+        let p = Program {
+            wave64: false,
+            vgprs: 12,
+            blocks: vec![Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: vec![
+                    i0_tlas,
+                    i1_shr3,
+                    i2_shl6,
+                    i3_clear_neg1,
+                    i4_or112,
+                    i5_add,
+                    i6_load,
+                ],
+                exit: Exit::End,
+            }],
+            inputs: vec![
+                (Reg::V(1), v_inst_ptr),
+                (Reg::V(3), v_zero),
+                (Reg::V(8), v_addr_hi),
+            ],
+        };
+
+        let du = DefUse::build(&p);
+        let cfg = Cfg::build(&p);
+        let loops = cfg.natural_loops(&p);
+        let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
+        let mut st = crate::structure::structure(&p).expect("CFG must structure");
+        st.guards[0][3] = Some(Bool::FALSE); // Guarded miss-clear on i3; i6 is unguarded.
+        let mut meets = crate::structure::FastMeets::default();
+
+        let tlas_loads: HashSet<Site> = std::iter::once((0, 0)).collect();
+        let mut inst_map: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+        inst_map.insert(v_inst_ptr, std::iter::once(3).collect());
+        let tri_map: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+        let blas_map: HashMap<Value, (Site, BTreeSet<usize>)> = HashMap::new();
+
+        let (fields, qs, _) = classify_bvh_global_load(
+            &p,
+            &st,
+            Some(&st),
+            &cfg,
+            &loop_idx,
+            &du,
+            &mut meets,
+            &tlas_loads,
+            &inst_map,
+            &tri_map,
+            &blas_map,
+            (0, 6),
+        )
+        .expect("(tlas | 112) + guarded(-1, inst_off) MUST classify as AttrField::InstanceIndex");
+        assert!(matches!(fields.as_slice(), [AttrField::InstanceIndex]));
+        assert_eq!(qs, std::iter::once(3).collect());
+    }
+
+    #[test]
+    fn hwrt5_5_unwidened_init_roots_ignore_widened_only_dead_live_out() {
+        let v_dead_out = Value(6394);
+        let v_dead_init = Value(4540);
+        let v_live_out = Value(7001);
+        let v_live_init = Value(5001);
+
+        let live_outs = vec![
+            (
+                v_dead_out,
+                LiveOutKind::CommittedTriPtr {
+                    init: RayVal::Value(v_dead_init),
+                },
+            ),
+            (
+                v_live_out,
+                LiveOutKind::Passthrough(RayVal::Value(v_live_init)),
+            ),
+        ];
+
+        let mut live_ctxs: HashMap<Value, Vec<DemandCtx>> = HashMap::new();
+        live_ctxs.insert(v_dead_out, vec![DemandCtx::TOP]);
+        live_ctxs.insert(v_live_out, vec![DemandCtx::TOP]);
+
+        let sharp_ctx = DemandCtx::at(10, Bool::FALSE, None);
+        let mut uw_ctxs: HashMap<Value, Vec<DemandCtx>> = HashMap::new();
+        uw_ctxs.insert(v_live_out, vec![sharp_ctx]);
+
+        let fallback = [DemandCtx::at(5, Bool::TRUE, None)];
+        let mut extra: HashMap<Value, Vec<DemandCtx>> = HashMap::new();
+        let mut unwidened: HashMap<Value, Vec<DemandCtx>> = HashMap::new();
+
+        let changed = propagate_live_out_init_roots(
+            &live_outs,
+            None,
+            &live_ctxs,
+            Some(&uw_ctxs),
+            &fallback,
+            true,
+            &mut extra,
+            &mut unwidened,
+        );
+        assert!(changed);
+        assert_eq!(
+            extra.get(&v_dead_init),
+            Some(&vec![DemandCtx::TOP]),
+            "widened map must still track v_dead_init so SSA Passthrough stays defined"
+        );
+        assert!(
+            !unwidened.contains_key(&v_dead_init),
+            "live-out absent from exact unwidened uw_ctxs MUST NOT poison unwidened_live_init_roots with TOP"
+        );
+        assert_eq!(
+            unwidened.get(&v_live_init),
+            Some(&vec![sharp_ctx]),
+            "live-out present in uw_ctxs must propagate its exact unwidened DemandCtx"
+        );
+    }
+
+    #[test]
+    fn hwrt5_6_propagate_ptr_provenance_prunes_bdd_infeasible_phi_edge() {
+        use crate::gfx10::{Encoding, Fields, Instruction, Operand};
+        use crate::ir::{Block, Exit, Inst, Phi};
+
+        // Real structured CFG mirroring CS_GatherAlphaVBuffer_WithFar (46e83e5586308594):
+        //   B0: s_cmp_lg_u32 s20, 0; s_cbranch_scc0 -> taken=B2 (miss: ptr), not_taken=B1 (hit: attr)
+        //   B3: v_merged = phi [v_attr@B1, v_ptr@B2]; s_cbranch_scc0 -> taken=B5 (miss), not_taken=B4 (hit)
+        //   B6: v_out_clean = phi [v_merged@B4, v_const@B5]   (MUST NOT inherit ptr provenance)
+        //       v_out_dirty = phi [v_const@B4,  v_merged@B5]  (MUST inherit ptr provenance)
+        let v_ptr = Value(1);
+        let v_attr = Value(2);
+        let v_const = Value(3);
+        let s_cond = Value(4);
+        let scc_hit = Value(5);
+        let v_merged = Value(6);
+        let v_out_clean = Value(7);
+        let v_out_dirty = Value(8);
+
+        let cmp_hit = Inst {
+            machine: Instruction::new(0, Encoding::Sopc, 0x007, Vec::new()), // s_cmp_lg_u32
+            fields: Fields::Sop {
+                dst: None,
+                src: vec![Operand::Scalar { code: 20, dwords: 1 }, Operand::Literal(0)],
+                imm: None,
+            },
+            reads: vec![(Reg::S(20), s_cond)],
+            writes: vec![(Reg::Scc, scc_hit)],
+        };
+        let mk_br_scc0 = |off: usize| Inst {
+            machine: Instruction::new(off, Encoding::Sopp, 0x004, Vec::new()), // s_cbranch_scc0
+            fields: Fields::Sopp { imm: 0 },
+            reads: vec![(Reg::Scc, scc_hit)],
+            writes: Vec::new(),
+        };
+
+        let p = Program {
+            wave64: false,
+            vgprs: 16,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: vec![],
+                    phis: vec![],
+                    insts: vec![cmp_hit, mk_br_scc0(4)],
+                    exit: Exit::Branch { taken: 2, not_taken: 1 },
+                },
+                Block {
+                    offset: 8,
+                    preds: vec![0],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::Jump(3),
+                },
+                Block {
+                    offset: 12,
+                    preds: vec![0],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::Jump(3),
+                },
+                Block {
+                    offset: 16,
+                    preds: vec![1, 2],
+                    phis: vec![Phi {
+                        reg: Reg::V(10),
+                        value: v_merged,
+                        args: vec![v_attr, v_ptr],
+                    }],
+                    insts: vec![mk_br_scc0(16)],
+                    exit: Exit::Branch { taken: 5, not_taken: 4 },
+                },
+                Block {
+                    offset: 20,
+                    preds: vec![3],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::Jump(6),
+                },
+                Block {
+                    offset: 24,
+                    preds: vec![3],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::Jump(6),
+                },
+                Block {
+                    offset: 28,
+                    preds: vec![4, 5],
+                    phis: vec![
+                        Phi {
+                            reg: Reg::V(10),
+                            value: v_out_clean,
+                            args: vec![v_merged, v_const],
+                        },
+                        Phi {
+                            reg: Reg::V(11),
+                            value: v_out_dirty,
+                            args: vec![v_const, v_merged],
+                        },
+                    ],
+                    insts: vec![],
+                    exit: Exit::End,
+                },
+            ],
+            inputs: vec![
+                (Reg::V(10), v_ptr),
+                (Reg::V(12), v_attr),
+                (Reg::V(13), v_const),
+                (Reg::S(20), s_cond),
+            ],
+        };
+
+        let st = crate::structure::structure(&p).expect("CFG must structure");
+        let cfg = Cfg::build(&p);
+        let loops = cfg.natural_loops(&p);
+        let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
+        let du = DefUse::build(&p);
+        let mut meets = crate::structure::FastMeets::default();
+        let skipped = HashSet::new();
+        let mut seeds = HashSet::new();
+        seeds.insert(v_ptr);
+        let mut map: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+        map.insert(v_ptr, std::iter::once(1).collect());
+
+        propagate_ptr_provenance(
+            &p,
+            &st,
+            &cfg,
+            &loop_idx,
+            &du,
+            &mut meets,
+            &skipped,
+            &seeds,
+            &mut map,
+        );
+
+        assert!(map.contains_key(&v_merged), "v_merged carries ptr on B2 (miss) arm");
+        assert!(
+            !map.contains_key(&v_out_clean),
+            "B4 -> B6 has hit=true contradicting B2 -> B3 (hit=false); v_out_clean must stay untainted"
+        );
+        assert!(
+            map.contains_key(&v_out_dirty),
+            "B5 -> B6 has hit=false matching B2 -> B3; v_out_dirty must still inherit ptr provenance"
+        );
+    }
+
+    #[test]
+    fn p0_3_detect_pre_tri_const_cull_opaque_detects_both_polarities() {
+        use crate::gfx10::{Encoding, Fields, Instruction, Operand, Valu};
+        use crate::ir::{Block, Exit, Inst};
+
+        let mk_prog = |cmp_op: u16| -> Program {
+            let v_tri_hdr = Value(1);
+            let v_inst_bits = Value(2);
+            let v_opq = Value(3);
+            let s_mask = Value(4);
+            let s_exec_in = Value(5);
+            let s_exec_out = Value(6);
+            let s_save = Value(7);
+            let and_or = Inst {
+                machine: Instruction::new(0, Encoding::Vop3, 0x371, Vec::new()), // v_and_or_b32
+                fields: Fields::Valu(Valu {
+                    dst: Some(Operand::Vector { reg: 10, dwords: 1 }),
+                    carry: None,
+                    src: vec![
+                        Operand::Vector { reg: 1, dwords: 1 },
+                        Operand::Const(129), // inline 1
+                        Operand::Vector { reg: 2, dwords: 1 },
+                    ],
+                    neg: 0, abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None,
+                }),
+                reads: vec![(Reg::V(1), v_tri_hdr), (Reg::V(2), v_inst_bits)],
+                writes: vec![(Reg::V(10), v_opq)],
+            };
+            let cmp = Inst {
+                machine: Instruction::new(8, Encoding::Vopc, cmp_op, Vec::new()), // v_cmp_eq_u32 / v_cmp_ne_u32
+                fields: Fields::Valu(Valu {
+                    dst: Some(Operand::Scalar { code: VCC, dwords: 1 }),
+                    carry: None,
+                    src: vec![Operand::Const(129), Operand::Vector { reg: 10, dwords: 1 }],
+                    neg: 0, abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None,
+                }),
+                reads: vec![(Reg::V(10), v_opq)],
+                writes: vec![(Reg::S(VCC), s_mask)],
+            };
+            let save_exec = Inst {
+                machine: Instruction::new(12, Encoding::Sop1, 0x03C, Vec::new()), // s_and_saveexec_b32
+                fields: Fields::Sop {
+                    dst: Some(Operand::Scalar { code: 20, dwords: 1 }),
+                    src: vec![Operand::Scalar { code: VCC, dwords: 1 }],
+                    imm: None,
+                },
+                reads: vec![(Reg::S(VCC), s_mask), (Reg::S(EXEC), s_exec_in)],
+                writes: vec![(Reg::S(20), s_save), (Reg::S(EXEC), s_exec_out)],
+            };
+            let br_execz = Inst {
+                machine: Instruction::new(16, Encoding::Sopp, 0x008, Vec::new()), // s_cbranch_execz
+                fields: Fields::Sopp { imm: 0 },
+                reads: vec![(Reg::S(EXEC), s_exec_out)],
+                writes: Vec::new(),
+            };
+            Program {
+                wave64: false,
+                vgprs: 16,
+                blocks: vec![
+                    Block {
+                        offset: 0,
+                        preds: vec![],
+                        phis: vec![],
+                        insts: vec![and_or, cmp, save_exec, br_execz],
+                        exit: Exit::Branch { taken: 2, not_taken: 1 },
+                    },
+                    Block { offset: 20, preds: vec![0], phis: vec![], insts: vec![], exit: Exit::Jump(3) },
+                    Block { offset: 24, preds: vec![0], phis: vec![], insts: vec![], exit: Exit::Jump(3) },
+                    Block { offset: 28, preds: vec![1, 2], phis: vec![], insts: vec![], exit: Exit::End },
+                ],
+                inputs: vec![
+                    (Reg::V(1), v_tri_hdr),
+                    (Reg::V(2), v_inst_bits),
+                    (Reg::S(EXEC), s_exec_in),
+                ],
+            }
+        };
+
+        let region_blocks: HashSet<usize> = [0, 1, 2, 3].into_iter().collect();
+        // v_cmp_eq_u32 (opcode 0x0C2): skips non-opaque -> RAY_FLAG_CULL_NON_OPAQUE (0x80)
+        let p_eq = mk_prog(0x0C2);
+        let du_eq = DefUse::build(&p_eq);
+        assert_eq!(
+            detect_pre_tri_const_cull_opaque(&p_eq, &du_eq, &region_blocks, 1),
+            RAY_FLAG_CULL_NON_OPAQUE
+        );
+        // v_cmp_ne_u32 (opcode 0x0C5): skips opaque -> RAY_FLAG_CULL_OPAQUE (0x40)
+        let p_ne = mk_prog(0x0C5);
+        let du_ne = DefUse::build(&p_ne);
+        assert_eq!(
+            detect_pre_tri_const_cull_opaque(&p_ne, &du_ne, &region_blocks, 1),
+            RAY_FLAG_CULL_OPAQUE
+        );
+    }
+
+    #[test]
+    fn p0_4_detect_pure_opaque_accept_first_template_b_inner_latch_ssa() {
+        use crate::gfx10::{Encoding, Fields, Instruction, Operand, Valu};
+        use crate::ir::{Block, Exit, Inst, Phi};
+
+        let mk_case = |tri_sets_stop: bool| -> (Program, BvhRegion, HashSet<usize>) {
+            let s_hit = Value(1);
+            let s_iter = Value(2);
+            let v_tri_state = Value(3);
+            let v_merged = Value(4);
+            let v_latch_state = Value(5);
+            let s_exec_out = Value(6);
+            let tri_insts = if tri_sets_stop {
+                vec![Inst {
+                    machine: Instruction::new(0, Encoding::Vop3, 0x101, Vec::new()), // v_cndmask_b32
+                    fields: Fields::Valu(Valu {
+                        dst: Some(Operand::Vector { reg: 57, dwords: 1 }),
+                        carry: None,
+                        src: vec![
+                            Operand::Const(131), // 3 (continue on miss)
+                            Operand::Const(128), // 0 (stop on hit)
+                            Operand::Scalar { code: VCC, dwords: 1 },
+                        ],
+                        neg: 0, abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None,
+                    }),
+                    reads: vec![(Reg::S(VCC), s_hit)],
+                    writes: vec![(Reg::V(57), v_tri_state)],
+                }]
+            } else {
+                vec![Inst {
+                    machine: Instruction::new(0, Encoding::Vop1, 0x001, Vec::new()), // v_mov_b32 v57, 3
+                    fields: Fields::Valu(Valu {
+                        dst: Some(Operand::Vector { reg: 57, dwords: 1 }),
+                        carry: None,
+                        src: vec![Operand::Const(131)],
+                        neg: 0, abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None,
+                    }),
+                    reads: vec![],
+                    writes: vec![(Reg::V(57), v_tri_state)],
+                }]
+            };
+            // Inner latch copies v57 into a DIFFERENT VGPR v30 via v_cndmask_b32(0, v57, iter_ok)
+            // and tests v_cmpx_ne_u32(3, v30) while outer latch B3 is an empty wrapper block.
+            let latch_cnd = Inst {
+                machine: Instruction::new(16, Encoding::Vop3, 0x101, Vec::new()), // v_cndmask_b32
+                fields: Fields::Valu(Valu {
+                    dst: Some(Operand::Vector { reg: 30, dwords: 1 }),
+                    carry: None,
+                    src: vec![
+                        Operand::Const(128),
+                        Operand::Vector { reg: 57, dwords: 1 },
+                        Operand::Scalar { code: 20, dwords: 1 },
+                    ],
+                    neg: 0, abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None,
+                }),
+                reads: vec![(Reg::V(57), v_merged), (Reg::S(20), s_iter)],
+                writes: vec![(Reg::V(30), v_latch_state)],
+            };
+            let latch_cmp = Inst {
+                machine: Instruction::new(24, Encoding::Vopc, 0x0D5, Vec::new()), // v_cmpx_ne_u32
+                fields: Fields::Valu(Valu {
+                    dst: None,
+                    carry: None,
+                    src: vec![Operand::Const(131), Operand::Vector { reg: 30, dwords: 1 }],
+                    neg: 0, abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None,
+                }),
+                reads: vec![(Reg::V(30), v_latch_state)],
+                writes: vec![(Reg::S(EXEC), s_exec_out)],
+            };
+            let p = Program {
+                wave64: false,
+                vgprs: 64,
+                blocks: vec![
+                    Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+                    Block { offset: 4, preds: vec![0, 2], phis: vec![], insts: tri_insts, exit: Exit::Jump(2) },
+                    Block {
+                        offset: 12,
+                        preds: vec![1],
+                        phis: vec![Phi { reg: Reg::V(57), value: v_merged, args: vec![v_tri_state] }],
+                        insts: vec![latch_cnd, latch_cmp],
+                        exit: Exit::Branch { taken: 1, not_taken: 3 },
+                    },
+                    Block { offset: 28, preds: vec![2], phis: vec![], insts: vec![], exit: Exit::Jump(0) },
+                ],
+                inputs: vec![(Reg::S(VCC), s_hit), (Reg::S(20), s_iter)],
+            };
+            let region = BvhRegion {
+                outer: NatLoop {
+                    header: 0,
+                    blocks: [0, 1, 2, 3].into_iter().collect(),
+                    latches: vec![3],
+                    entries: vec![],
+                    exits: vec![],
+                },
+                inner: Some(NatLoop {
+                    header: 1,
+                    blocks: [1, 2].into_iter().collect(),
+                    latches: vec![2],
+                    entries: vec![0],
+                    exits: vec![3],
+                }),
+                bvh_sites: vec![],
+            };
+            (p, region, [0, 1, 2, 3].into_iter().collect())
+        };
+
+        let (p_hit, reg_hit, rblks) = mk_case(true);
+        let du_hit = DefUse::build(&p_hit);
+        assert!(
+            detect_pure_opaque_accept_first(&p_hit, &du_hit, &reg_hit, &rblks, false, 1),
+            "Template B Form B inner-latch 3/0 state SSA chain must detect ACCEPT_FIRST_HIT"
+        );
+        let (p_closest, reg_closest, rblks2) = mk_case(false);
+        let du_closest = DefUse::build(&p_closest);
+        assert!(
+            !detect_pure_opaque_accept_first(&p_closest, &du_closest, &reg_closest, &rblks2, false, 1),
+            "closest-hit tri_blk writing 3 must NOT falsely trigger ACCEPT_FIRST_HIT"
         );
     }
 }

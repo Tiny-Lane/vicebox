@@ -103,6 +103,10 @@ const MAX_NODES: usize = 1 << 21;
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
+/// Unsatisfiable subproblems cached recursively by [`FastMeets`].
+const MAX_FAST_UNSAT: usize = 1 << 18;
+/// Top-level query results (both SAT/exhausted and UNSAT) cached by [`FastMeets`].
+const MAX_FAST_TOP: usize = 1 << 16;
 
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
@@ -110,6 +114,33 @@ const MAX_MEETS: usize = 1 << 18;
 #[derive(Debug, Default)]
 pub struct Meets {
     none: Map<Box<[u32]>, usize>,
+}
+
+/// Memo table for [`Bools::meet_fast`], keeping recursive exact UNSAT DAG
+/// memoization separate from top-level (`at == 0`) SAT/UNSAT/exhausted query
+/// caching so SAT descents never allocate or crowd out UNSAT subproblems.
+#[derive(Debug, Default)]
+pub struct FastMeets {
+    unsat: HashSet<Box<[u32]>, BuildHasherDefault<Fx>>,
+    /// `(sat, solved_budget)`: `usize::MAX` for exact SAT/UNSAT proofs (valid at any budget);
+    /// finite `budget` for budget-exhausted queries (valid for any call with `<= budget`).
+    top: Map<Box<[u32]>, (bool, usize)>,
+    total_splits: usize,
+}
+
+impl FastMeets {
+    /// Total case splits performed through this table so callers can apply
+    /// per-region budgets without permanently poisoning later regions.
+    pub fn total_splits(&self) -> usize {
+        self.total_splits
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastMeetRes {
+    Unsat,
+    Sat,
+    Exhausted,
 }
 
 impl Bools {
@@ -143,19 +174,16 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (mut seen, mut vars_set, mut stack) = (HashSet::new(), HashSet::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
-                vars.push(v);
-            }
+            vars_set.insert(v);
             stack.extend([lo, hi]);
         }
-        vars
+        vars_set.into_iter().collect()
     }
 
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
@@ -330,6 +358,243 @@ impl Bools {
         }
         work.truncate(at);
         found
+    }
+
+    /// Bounded, memoized feasibility test for pruning queries.
+    ///
+    /// Returns `false` ONLY when proven unsatisfiable across every lane; returns
+    /// `true` when satisfiable OR when `budget` / [`MAX_FAST_TOTAL_SPLITS`] is
+    /// exhausted (conservatively satisfiable). Exploits reduced-BDD invariants
+    /// (`b && !b == false`, single non-constant node is always SAT), caches
+    /// recursive UNSAT subproblems separately from top-level query results, and
+    /// performs zero heap allocations along SAT recursion paths.
+    pub fn meet_fast(
+        &self,
+        all: &[(Bool, bool)],
+        budget: usize,
+        cache: &mut FastMeets,
+    ) -> bool {
+        !matches!(self.meet_fast_raw(all, budget, cache), FastMeetRes::Unsat)
+    }
+
+    /// Like [`Self::meet_fast`] for `base /\ !extra_negs`, checking the full
+    /// conjunction in one call and falling back to `base` alone ONLY if the
+    /// full conjunction exhausts `budget`. Top-level results are cached consistently.
+    pub fn meet_fast_with_negs(
+        &self,
+        base: &[(Bool, bool)],
+        extra_negs: &[Bool],
+        budget: usize,
+        cache: &mut FastMeets,
+    ) -> bool {
+        if extra_negs.is_empty() {
+            return self.meet_fast(base, budget, cache);
+        }
+        let mut work: Vec<u32> = Vec::with_capacity(base.len() + extra_negs.len());
+        for &(b, holds) in base {
+            work.push(b.0 << 1 | u32::from(holds));
+        }
+        for &ng in extra_negs {
+            work.push(ng.0 << 1);
+        }
+        let Some(end) = self.normalize_meet_slice(0, &mut work) else {
+            return false;
+        };
+        if end <= 1 {
+            return true;
+        }
+        if let Some(&(cached, solved_budget)) = cache.top.get(&work[..end])
+            && solved_budget >= budget
+        {
+            return cached;
+        }
+        if cache.unsat.contains(&work[..end]) {
+            return false;
+        }
+        let key: Option<Box<[u32]>> = (cache.top.len() < MAX_FAST_TOP).then(|| work[..end].into());
+        let mut b_rem = budget;
+        let mut res = self.meet_fast_split(0, end, &mut work, &mut b_rem, cache);
+        if res == FastMeetRes::Exhausted {
+            if !self.meet_fast(base, 512, cache) {
+                res = FastMeetRes::Unsat;
+            } else {
+                let mut pair: Vec<(Bool, bool)> = Vec::with_capacity(base.len() + 1);
+                pair.extend_from_slice(base);
+                for &ng in extra_negs.iter().rev() {
+                    pair.push((ng, false));
+                    let sat = self.meet_fast(&pair, 512, cache);
+                    pair.pop();
+                    if !sat {
+                        res = FastMeetRes::Unsat;
+                        break;
+                    }
+                }
+            }
+        }
+        let sat = !matches!(res, FastMeetRes::Unsat);
+        let entry_budget = if res == FastMeetRes::Exhausted {
+            budget
+        } else {
+            usize::MAX
+        };
+        if let Some(k) = key {
+            cache.top.insert(k, (sat, entry_budget));
+        }
+        sat
+    }
+
+    fn meet_fast_raw(
+        &self,
+        all: &[(Bool, bool)],
+        budget: usize,
+        cache: &mut FastMeets,
+    ) -> FastMeetRes {
+        let mut work: Vec<u32> = all
+            .iter()
+            .map(|&(b, holds)| b.0 << 1 | u32::from(holds))
+            .collect();
+        let Some(end) = self.normalize_meet_slice(0, &mut work) else {
+            return FastMeetRes::Unsat;
+        };
+        if end <= 1 {
+            return FastMeetRes::Sat;
+        }
+        if let Some(&(cached, solved_budget)) = cache.top.get(&work[..end])
+            && solved_budget >= budget
+        {
+            return if cached {
+                if solved_budget == usize::MAX {
+                    FastMeetRes::Sat
+                } else {
+                    FastMeetRes::Exhausted
+                }
+            } else {
+                FastMeetRes::Unsat
+            };
+        }
+        if cache.unsat.contains(&work[..end]) {
+            return FastMeetRes::Unsat;
+        }
+        let key: Option<Box<[u32]>> = (cache.top.len() < MAX_FAST_TOP).then(|| work[..end].into());
+        let mut b_rem = budget;
+        let res = self.meet_fast_split(0, end, &mut work, &mut b_rem, cache);
+        if let Some(k) = key {
+            let entry_budget = if res == FastMeetRes::Exhausted {
+                budget
+            } else {
+                usize::MAX
+            };
+            cache
+                .top
+                .insert(k, (!matches!(res, FastMeetRes::Unsat), entry_budget));
+        }
+        res
+    }
+
+    /// Normalizes `work[at..]` in place (strips constants, sorts, dedups, and
+    /// checks for O(1) complementary contradictions `(b, false) && (b, true)`).
+    /// Returns `None` on immediate UNSAT, else `Some(end)`.
+    fn normalize_meet_slice(&self, at: usize, work: &mut Vec<u32>) -> Option<usize> {
+        let mut kept = at;
+        for i in at..work.len() {
+            let (b, holds) = (work[i] >> 1, work[i] & 1 != 0);
+            if b > Bool::TRUE.0 {
+                work[kept] = work[i];
+                kept += 1;
+            } else if (b == Bool::TRUE.0) != holds {
+                work.truncate(at);
+                return None;
+            }
+        }
+        work.truncate(kept);
+        if kept == at {
+            return Some(at);
+        }
+        work[at..].sort_unstable();
+        let mut end = at + 1;
+        for i in at + 1..kept {
+            if (work[i] ^ work[end - 1]) == 1 {
+                work.truncate(at);
+                return None;
+            }
+            if work[i] != work[end - 1] {
+                work[end] = work[i];
+                end += 1;
+            }
+        }
+        work.truncate(end);
+        Some(end)
+    }
+
+    fn meet_fast_in(
+        &self,
+        at: usize,
+        work: &mut Vec<u32>,
+        budget: &mut usize,
+        cache: &mut FastMeets,
+    ) -> FastMeetRes {
+        let Some(end) = self.normalize_meet_slice(at, work) else {
+            return FastMeetRes::Unsat;
+        };
+        if end - at <= 1 {
+            work.truncate(at);
+            return FastMeetRes::Sat;
+        }
+        if cache.unsat.contains(&work[at..end]) {
+            work.truncate(at);
+            return FastMeetRes::Unsat;
+        }
+        self.meet_fast_split(at, end, work, budget, cache)
+    }
+
+    fn meet_fast_split(
+        &self,
+        at: usize,
+        end: usize,
+        work: &mut Vec<u32>,
+        budget: &mut usize,
+        cache: &mut FastMeets,
+    ) -> FastMeetRes {
+        if *budget == 0 {
+            work.truncate(at);
+            return FastMeetRes::Exhausted;
+        }
+        *budget -= 1;
+        cache.total_splits += 1;
+        let top = |code: u32| self.nodes[(code >> 1) as usize].0;
+        let v = work[at..end]
+            .iter()
+            .map(|&c| top(c))
+            .min()
+            .expect("not empty");
+        let mut any_exhausted = false;
+        for value in [false, true] {
+            for i in at..end {
+                let (lo, hi) = self.split(Bool(work[i] >> 1), v);
+                work.push((if value { hi } else { lo }).0 << 1 | (work[i] & 1));
+            }
+            match self.meet_fast_in(end, work, budget, cache) {
+                FastMeetRes::Sat => {
+                    work.truncate(at);
+                    return FastMeetRes::Sat;
+                }
+                FastMeetRes::Exhausted => {
+                    any_exhausted = true;
+                    break;
+                }
+                FastMeetRes::Unsat => {}
+            }
+        }
+        let res = if any_exhausted {
+            FastMeetRes::Exhausted
+        } else {
+            if cache.unsat.len() < MAX_FAST_UNSAT {
+                cache.unsat.insert(work[at..end].into());
+            }
+            FastMeetRes::Unsat
+        };
+        work.truncate(at);
+        res
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -1557,6 +1822,58 @@ mod tests {
             "{none} {some} {gave_up}"
         );
         assert!(seen.none.len() > 100);
+    }
+
+    #[test]
+    fn meet_fast_sound_and_complementary_zero_splits() {
+        let mut b = Bools::new();
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut f: Vec<Bool> = (0..16).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        for _ in 0..80 {
+            let (x, y) = (f[random(f.len())], f[random(f.len())]);
+            let made = match random(4) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            };
+            f.push(made);
+        }
+        let mut cache = FastMeets::default();
+        // Complementary pair `(x, true) && (x, false)` must resolve in 0 splits.
+        for &x in &f {
+            assert!(!b.meet_fast(&[(x, true), (x, false)], 0, &mut cache));
+        }
+        assert_eq!(cache.total_splits, 0);
+        // Single non-constant reduced BDD must resolve SAT in 0 splits.
+        for &x in &f {
+            if x != Bool::FALSE && x != Bool::TRUE {
+                assert!(b.meet_fast(&[(x, true)], 0, &mut cache));
+                assert!(b.meet_fast(&[(x, false)], 0, &mut cache));
+            }
+        }
+        assert_eq!(cache.total_splits, 0);
+        // Random multi-term queries: meet_fast may only be more conservative (true), never falsely false.
+        for _ in 0..600 {
+            let all: Vec<(Bool, bool)> = (0..2 + random(5))
+                .map(|_| (f[random(f.len())], random(2) == 0))
+                .collect();
+            let exact = meet_anew(&b, all.clone(), &mut usize::MAX.clone());
+            let fast_big = b.meet_fast(&all, 2048, &mut cache);
+            if !fast_big {
+                assert!(!exact, "meet_fast returned false on SAT formula {all:?}");
+            }
+            let fast_small = b.meet_fast(&all, 2, &mut cache);
+            if !fast_small {
+                assert!(!exact, "meet_fast(2) returned false on SAT formula {all:?}");
+            }
+        }
     }
 
     #[test]

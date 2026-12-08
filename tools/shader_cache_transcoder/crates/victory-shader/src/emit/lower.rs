@@ -195,6 +195,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Emitted `dx.op.barrier` modes in block order.
+    #[cfg(test)]
+    pub barrier_modes: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -591,6 +594,11 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// Single-warp compute shader (`host_threads <= 32`) with LDS and no divergent
+    /// plain-jump loop aborts: per IR block whether every lane of the warp reaches it,
+    /// allowing `dx.op.barrier(80, 9)` (`TGSM_FENCE | SYNC_THREAD_GROUP`) to reconverge
+    /// lanes across inner EXEC/bounds guards under Independent Thread Scheduling.
+    single_warp_lds_sync: Option<Vec<bool>>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -959,6 +967,32 @@ pub(super) fn without_strict_joins<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn all_lane_blocks_of(st: &Structured) -> Option<Vec<bool>> {
     all_lane_blocks(st)
+}
+
+/// Blocks inside BVH traversal regions that HW-RT `RayQuery` lifting eliminates
+/// (both skipped blocks and lifted loop headers) for `p` under `st`.
+pub(super) fn hw_rt_lifted_blocks(
+    native: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    io: &Io,
+    res: &Resources,
+) -> HashSet<usize> {
+    let parts = Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let plan = ray_query::analyze(&parts);
+    let mut blocks = plan.skipped_blocks;
+    blocks.extend(plan.by_header.keys().copied());
+    blocks
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
@@ -1471,7 +1505,11 @@ impl<'a> Lower<'a> {
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+        let single_warp = matches!(x.native.io, StageIo::Cs(_))
+            && s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
+        let need_block_sync_info =
+            insts().any(|i| i.name() == "s_barrier") || (single_warp && s.lds_dwords > 0);
+        let (fence_only, single_warp_lds_sync) = if need_block_sync_info {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -1481,24 +1519,115 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
+            let all = all_lane_blocks(x.st);
+            let is_live_block = |b: usize| {
+                !rq_plan.skipped_blocks.contains(&b) && !rq_plan.by_header.contains_key(&b)
+            };
             let cut_short = x
                 .st
                 .exits
                 .iter()
                 .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
-            let all = all_lane_blocks(x.st);
-            (0..p.blocks.len())
+                .any(|(b, e)| is_live_block(b) && matches!(*e, LaneExit::Jump(t) if back(b, t)));
+            let div_abort_blocks: Vec<(usize, usize)> = all.as_ref().map_or_else(Vec::new, |all| {
+                x.st.exits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(b, e)| {
+                        if is_live_block(b) && !all.get(b).copied().unwrap_or(false) {
+                            match *e {
+                                LaneExit::Jump(t) if back(b, t) => Some((b, t)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            });
+            let divergent_cut_short = all.is_none() || !div_abort_blocks.is_empty();
+            // Blocks reachable after a divergent `LaneExit::Jump` back-edge
+            // (`abort_block` -> `ret void`). If one lane hits the iteration cap
+            // and returns early while other lanes exit normally, any downstream
+            // `single_warp_lds_sync` group barrier would deadlock, so downgrade
+            // those blocks to a TGSM memory fence (`8`).
+            let mut post_div_abort = vec![false; p.blocks.len()];
+            if !div_abort_blocks.is_empty() {
+                let mut stack: Vec<usize> = Vec::new();
+                for &(_, t) in &div_abort_blocks {
+                    if !post_div_abort[t] {
+                        post_div_abort[t] = true;
+                        stack.push(t);
+                    }
+                }
+                if let Some(regions) = lane_analysis::lane_regions(x.st) {
+                    for (d, region) in regions {
+                        if div_abort_blocks
+                            .iter()
+                            .any(|&(b, _)| region.get(b).copied().unwrap_or(false))
+                            && !post_div_abort[d]
+                        {
+                            post_div_abort[d] = true;
+                            stack.push(d);
+                        }
+                    }
+                }
+                while let Some(u) = stack.pop() {
+                    match x.st.exits[u] {
+                        LaneExit::Jump(next) => {
+                            if !post_div_abort[next] {
+                                post_div_abort[next] = true;
+                                stack.push(next);
+                            }
+                        }
+                        LaneExit::Branch { taken, not_taken, .. } => {
+                            for next in [taken, not_taken] {
+                                if !post_div_abort[next] {
+                                    post_div_abort[next] = true;
+                                    stack.push(next);
+                                }
+                            }
+                        }
+                        LaneExit::End | LaneExit::Indirect => {}
+                    }
+                }
+            }
+            let fence_only: HashSet<usize> = (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
                 .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                    let cut = if single_warp {
+                        if super::group_sync() == 1 {
+                            divergent_cut_short
+                        } else {
+                            post_div_abort[b]
+                        }
+                    } else {
+                        cut_short
+                    };
+                    cut || all
+                        .as_ref()
+                        .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
                 })
-                .collect()
+                .collect();
+            let single_warp_lds_sync = if single_warp && s.lds_dwords > 0 {
+                all.map(|mut all| {
+                    if super::group_sync() == 1 && divergent_cut_short {
+                        all.fill(false);
+                    } else {
+                        for (b, sync) in all.iter_mut().enumerate() {
+                            if post_div_abort[b] {
+                                *sync = false;
+                            }
+                        }
+                    }
+                    all
+                })
+            } else {
+                None
+            };
+            (fence_only, single_warp_lds_sync)
         } else {
-            HashSet::new()
+            (HashSet::new(), None)
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -1624,6 +1753,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            single_warp_lds_sync,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -2485,6 +2615,21 @@ impl<'a> Lower<'a> {
                 self.s.m.terminate(original, Term::CondBr(runs, body, done));
                 self.s.m.terminate(done, Term::Ret);
                 self.s.entry = body;
+                // Out-of-bounds lanes returned early at `done`, so single-warp
+                // group-sync barriers inside `body` would deadlock on partial
+                // dispatches: downgrade them to memory fences.
+                if let Some(ref mut all) = self.single_warp_lds_sync {
+                    all.fill(false);
+                }
+                if matches!(self.x.native.io, StageIo::Cs(_))
+                    && self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32)
+                {
+                    for b in 0..p.blocks.len() {
+                        if p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier") {
+                            self.fence_only.insert(b);
+                        }
+                    }
+                }
             }
         }
         if self.twin.is_some()
@@ -2545,6 +2690,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            self.block[order[0]] = Some(self.cur);
+        } else if p.blocks[order[0]].preds.is_empty() {
+            self.zero_lifted_lds_prologue(counted);
             self.block[order[0]] = Some(self.cur);
         }
         let mut primitive_phis = Vec::new();
@@ -2715,6 +2863,8 @@ impl<'a> Lower<'a> {
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let barrier_modes = self.s.m.barrier_modes();
         let (dxil, direct_heap, table_access, mut raw_uav_tail_masks) = self.s.finish_with_usage();
         raw_uav_tail_masks.retain(|slot, _| !self.raw_uav_tail_excluded.contains(slot));
         Ok(Lowered {
@@ -2734,6 +2884,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles,
             #[cfg(test)]
             wave_ops,
+            #[cfg(test)]
+            barrier_modes,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -5537,6 +5689,78 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Zero-initializes title LDS at compute entry when HW-RT lifting removed LDS
+    /// stack writes inside skipped BVH loops while non-skipped LDS reads remain.
+    /// Prevents uninitialized groupshared memory from leaking into post-trace reads.
+    fn zero_lifted_lds_prologue(&mut self, counted: bool) {
+        let Some(threads) = self.s.threads else {
+            return;
+        };
+        let limit = self.s.title_lds_dwords;
+        if limit == 0 || !self.rq_plan.has_lifted_loops() || self.halves == Some(0) {
+            return;
+        }
+        let p = self.x.p;
+        let is_real_lds = |i: &Inst| {
+            matches!(i.fields, Fields::Ds { .. })
+                && !i.name().starts_with("ds_swizzle")
+                && !i.name().contains("permute")
+        };
+        let has_skipped_lds_write = self.rq_plan.skipped_blocks.iter().any(|&b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .any(|i| is_real_lds(i) && !i.name().starts_with("ds_read"))
+        });
+        if !has_skipped_lds_write {
+            return;
+        }
+        let has_live_lds_read = p.blocks.iter().enumerate().any(|(b, blk)| {
+            blk.insts.iter().enumerate().any(|(ii, i)| {
+                self.rq_plan.is_live_site(b, ii) && is_real_lds(i) && i.name().starts_with("ds_read")
+            })
+        });
+        if !has_live_lds_read {
+            return;
+        }
+        let stride = threads.iter().product::<u32>().max(1);
+        let pre = self.cur;
+        let i32t = self.s.t.i32;
+        let tid = self
+            .s
+            .op(pre, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let stride_v = self.s.m.i32(stride);
+        let limit_v = self.s.m.i32(limit);
+        let zero = self.s.m.i32(0);
+        let lds = self.s.lds();
+
+        let head = self.s.m.new_block();
+        let body = self.s.m.new_block();
+        let done = self.s.m.new_block();
+        self.s.m.terminate(pre, Term::Br(head));
+
+        let idx = self.s.m.phi(head, i32t);
+        let in_range = self.s.m.cmp(head, pred::IULT, idx, limit_v);
+        self.s.m.terminate(head, Term::CondBr(in_range, body, done));
+
+        let ptr = self.s.m.element(body, lds, idx);
+        self.s.m.store(body, ptr, zero);
+        let next = self.s.m.bin(body, Bin::Add, idx, stride_v);
+        self.s.m.terminate(body, Term::Br(head));
+        self.s.m.set_phi(idx, vec![(tid, pre), (next, body)]);
+
+        let sync_mode = if counted && self.partial_active.is_none() {
+            8
+        } else {
+            meeting_mode()
+        };
+        let mode = self.s.m.i32(sync_mode);
+        let void = self.s.t.void;
+        self.s
+            .op(done, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.cur = done;
+    }
+
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
     fn mesh_thread(&mut self) -> V {
@@ -5821,6 +6045,19 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if self.twin.is_none()
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && let Some(ref all) = self.single_warp_lds_sync
+        {
+            let write = !name.starts_with("ds_read");
+            if write || self.lds_last != Some(false) {
+                let sync = all.get(b).copied().unwrap_or(false);
+                let mode = self.s.m.i32(if sync { meeting_mode() } else { 8 });
+                let void = self.s.t.void;
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            }
+            self.lds_last = Some(write);
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -5843,10 +6080,12 @@ impl<'a> Lower<'a> {
                 let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
+                let single_warp = matches!(self.x.native.io, StageIo::Cs(_))
+                    && self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
                 let waits = match super::group_sync() {
                     0 => false,
                     1 => !self.fence_only.contains(&b),
-                    _ => true,
+                    _ => !(single_warp && self.fence_only.contains(&b)),
                 };
                 if !waits {
                     mode &= !1;
@@ -5939,7 +6178,11 @@ impl<'a> Lower<'a> {
         {
             let write = !name.starts_with("ds_read");
             if write || self.lds_last != Some(false) {
-                let (mode, void) = (self.s.m.i32(8), self.s.t.void);
+                let sync = self
+                    .single_warp_lds_sync
+                    .as_ref()
+                    .is_some_and(|all| all.get(b).copied().unwrap_or(false));
+                let (mode, void) = (self.s.m.i32(if sync { meeting_mode() } else { 8 }), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
             }
             self.lds_last = Some(write);

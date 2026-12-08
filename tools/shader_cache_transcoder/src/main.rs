@@ -1479,7 +1479,7 @@ fn main() {
                     }
 
                     let d = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if d % 5000 == 0 || d == total_n {
+                    if d % 1000 == 0 || d == total_n {
                         println!(
                             "Progress: {d}/{total_n} (ok={}, fail={}, val_fail={}, {:.1}s)",
                             ok_count.load(Ordering::Relaxed),

@@ -1752,3 +1752,352 @@ fn paired_lanes_partial_group_masks_inactive_upper_lanes() {
         assert_eq!(got[t], want, "partial group 48 lane {t}");
     }
 }
+
+/// P0-1: A Wave64 compute shader whose cross-half wave OR sits inside a
+/// skippable branch (`without_early_outs` / `without_skips` can translate it
+/// into two host waves with LDS exchange barriers) prefers exact paired-lane
+/// lowering on the untouched CFG before skip-stripping.
+#[test]
+fn wave64_skippable_branch_prefers_paired_before_skip_stripping() {
+    let mut w = vec![
+        vop1(0x01, 5, k(1)),    // v_mov_b32 v5, 1
+        vop2(0x16, 6, k(1), 0), // v_lshrrev_b32 v6, 1, v0
+        vop2(0x1A, 7, v(6), 5), // v_lshlrev_b32 v7, v6, v5
+        vopc(0xC4, 0, 0),       // v_cmp_gt_u32 vcc, s0, v0
+        sop1(0x24, 12, VCC),    // s_and_saveexec_b64 s[12:13], vcc
+        sopp(0x08, 23),         // s_cbranch_execz past OR + store (purely skippable!)
+    ];
+    w.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    w.extend([
+        vop1(0x01, 8, 7), // v_mov_b32 v8, s7
+    ]);
+    w.extend(store(8, 0, 0));
+    w.push(sop1(0x04, EXEC, 12)); // s_mov_b64 exec, s[12:13]
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let (pairs, wave) = super::paired(&c, &native, &p, &io, &res).expect("paired");
+    assert_eq!(wave, Some(32));
+    let chosen = super::emit(&c, &native, &p, &st, &io, &res).expect("emit with pairs");
+    let off = super::TEST_PAIRS.replace(Some(false));
+    let skip_stripped = super::emit(&c, &native, &p, &st, &io, &res).expect("emit without pairs");
+    super::TEST_PAIRS.set(off);
+    lower::TEST_HOST_WAVE.set(was);
+    assert_eq!(
+        chosen.dxil, pairs.dxil,
+        "Wave64 CS must choose paired lanes before skip-stripping"
+    );
+    assert_ne!(
+        skip_stripped.dxil, pairs.dxil,
+        "without pairs, skip-stripping fallback should produce distinct split-wave DXIL"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut chosen.dxil.clone()).expect("paired DXIL validation");
+    }
+}
+
+/// P0-2: Single-warp (`host_threads <= 32`) compute shaders with LDS but no
+/// console `s_barrier` (both native Wave32 `32x1x1` and paired Wave64 `64x1x1 -> 32x1x1`)
+/// emit `dx.op.barrier` (`SYNC_THREAD_GROUP | TGSM_FENCE`) around LDS accesses so
+/// lanes reconverge under Independent Thread Scheduling; multi-warp Wave32 (`64x1x1`)
+/// does not emit unsolicited single-warp LDS barriers.
+#[test]
+fn single_warp_wave32_and_paired_lds_emit_group_sync_barrier() {
+    let words: Vec<u32> = vec![
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (byte offset = lane * 4)
+        0x4A04_00C1, // v_add_nc_u32 v2, -1, v0
+        0xD834_0000, // ds_write_b32 v1, v2
+        0x0000_0201,
+        0x3A06_0081, // v_xor_b32 v3, 1, v0 (partner lane = lane ^ 1)
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xD8D8_0000, // ds_read_b32 v4, v3
+        0x0400_0003,
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 1, // buffer_store_dword v4, v1, s[8:11], 0 offen
+    ];
+    let lower_case = |wave64: bool, threads: u32, force_paired: bool| -> (HostShader, Vec<u32>) {
+        let native = native_with(&words, wave64, threads, 512);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let io = io::raise(&p, &native).expect("io");
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let lowered = if force_paired {
+            lower::with_paired_lanes(|| lower::lower(&parts)).expect("paired lower")
+        } else {
+            lower::lower(&parts).expect("lower")
+        };
+        lower::TEST_HOST_WAVE.set(was);
+        let modes = lowered.barrier_modes.clone();
+        let sh = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: lowered.half_views,
+            direct_heap: lowered.direct_heap,
+            table_access: lowered.table_access,
+            tlas_bindings: lowered.tlas_bindings,
+            hw_rt_ray_query: lowered.hw_rt_ray_query,
+            slot_memory_read_only: lowered.slot_memory_read_only,
+            raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut sh.dxil.clone()).expect("DXIL validation");
+        }
+        (sh, modes)
+    };
+    let (w32_single, w32_single_modes) = lower_case(false, 32, false);
+    let (w64_paired_single, w64_paired_modes) = lower_case(true, 64, true);
+    let (_w32_multi, w32_multi_modes) = lower_case(false, 64, false);
+    assert_eq!(
+        w32_single_modes,
+        vec![9, 9],
+        "single-warp native Wave32 LDS write->read must emit barrier(80, 9)"
+    );
+    assert_eq!(
+        w64_paired_modes,
+        vec![9, 9],
+        "single-warp paired Wave64 LDS write->read must emit barrier(80, 9), not fence-only 8"
+    );
+    assert!(
+        w32_multi_modes.is_empty(),
+        "multi-warp native Wave32 without s_barrier must not emit unsolicited single-warp LDS barriers"
+    );
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    for (label, shader, count) in [
+        ("wave32_32", &w32_single, 32u32),
+        ("paired_64", &w64_paired_single, 64u32),
+    ] {
+        let Ok((root, pso)) = host.compute_pipeline(shader) else { continue };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(count)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            })
+            .expect("dispatch single-warp LDS");
+        for t in 0..count {
+            assert_eq!(out[0][t as usize], (t ^ 1).wrapping_sub(1), "{label} lane {t}");
+        }
+    }
+}
+
+/// R34: A per-lane divergent self-loop (`d -> {d, exit}`) with LDS inside `d`
+/// must mark `d` non-all-lane (`all[d] == false`) via strict post-dominance so
+/// raw un-widened lowering never emits `barrier(80, 9)` inside `d` and full
+/// `emit` widens `d` to wave-wide without deadlocking on hardware.
+#[test]
+fn divergent_self_loop_lds_is_marked_divergent_and_widened_without_deadlock() {
+    let mut w: Vec<u32> = vec![
+        // Block 0 (entry):
+        vop2(0x1B, 1, k(3), 0), // v_and_b32 v1, 3, v0 (trip count 0..=3)
+        vop1(0x01, 2, k(0)),    // v_mov_b32 v2, 0 (counter)
+        vop2(0x1A, 3, k(2), 0), // v_lshlrev_b32 v3, 2, v0 (byte offset = lane * 4)
+        vop1(0x01, 4, k(0)),    // v_mov_b32 v4, 0 (sum)
+        // Block 1 (self-loop d):
+        vop2(0x25, 2, k(1), 2), // v_add_nc_u32 v2, 1, v2
+    ];
+    w.extend(ds(0x0D, 0, 3, 2, 0)); // ds_write_b32 v3, v2
+    w.extend(ds(0x36, 5, 3, 0, 0)); // ds_read_b32 v5, v3
+    w.extend([
+        vop2(0x25, 4, v(5), 4), // v_add_nc_u32 v4, v5, v4
+        vopc(0xC1, v(2), 1),    // v_cmp_lt_u32 vcc_lo, v2, v1
+        sopp(0x07, -8),         // s_cbranch_vccnz back to block 1
+    ]);
+    // Block 2 (exit):
+    w.extend(store(4, 3, 0));
+
+    let native = native_with(&w, false, 32, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let all = lower::all_lane_blocks_of(&st).expect("all_lane_blocks");
+    assert_eq!(all.len(), 3, "expected entry, self-loop, exit");
+    assert!(all[0], "entry block must be all-lane");
+    assert!(!all[1], "divergent self-loop latch must NOT be all-lane");
+    assert!(all[2], "post-loop exit block must be all-lane");
+    assert_eq!(
+        lower::branches_around(&st, &[1]),
+        Some(vec![1]),
+        "branches_around must report self-loop latch as its own enclosing branch"
+    );
+
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let raw = lower::lower(&parts).expect("raw lower");
+    assert!(
+        !raw.barrier_modes.is_empty() && raw.barrier_modes.iter().all(|&m| m == 8),
+        "un-widened divergent self-loop LDS must emit only fence-only barrier(80, 8), got {:?}",
+        raw.barrier_modes
+    );
+
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit widened self-loop");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(32)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        })
+        .expect("dispatch widened divergent self-loop");
+    // Scalar s_cbranch_vccnz loops until max(v0 & 3) == 3 iterations: sum = 1 + 2 + 3 = 6.
+    for t in 0..32usize {
+        assert_eq!(out[0][t], 6, "self-loop lane {t}");
+    }
+}
+
+/// R34: A multi-block divergent loop (`H -> B -> H` with `LaneExit::Jump(H)` back-edge
+/// and LDS in `H`, `B`, and post-loop `exit`) must:
+/// 1) mark both `H` (the exit branch `d`) and `B` non-all-lane while keeping `exit` all-lane;
+/// 2) downgrade even post-loop `exit` `single_warp_lds_sync` barriers to `8` when un-widened
+///    because `B`'s divergent `LaneExit::Jump` back-edge can take `abort_block` (`ret void`);
+/// 3) widen `H` to wave-wide in full `emit` and execute cleanly on hardware without deadlock.
+#[test]
+fn divergent_multiblock_loop_and_post_abort_lds_barrier_safety() {
+    let mut w: Vec<u32> = vec![
+        // Block 0 (entry):
+        vop2(0x1B, 1, k(3), 0), // v_and_b32 v1, 3, v0
+        vop1(0x01, 2, k(0)),    // v_mov_b32 v2, 0
+        vop2(0x1A, 3, k(2), 0), // v_lshlrev_b32 v3, 2, v0
+        // Block 1 (loop header / divergent exit branch d):
+        vop2(0x25, 2, k(1), 2), // v_add_nc_u32 v2, 1, v2
+    ];
+    w.extend(ds(0x0D, 0, 3, 2, 0)); // ds_write_b32 v3, v2
+    w.extend([
+        vopc(0xC1, v(2), 1), // v_cmp_lt_u32 vcc_lo, v2, v1
+        sopp(0x06, 3),       // s_cbranch_vccz +3 -> block 3 (exit)
+    ]);
+    // Block 2 (loop latch with LaneExit::Jump back-edge to block 1):
+    w.extend(ds(0x36, 5, 3, 0, 0)); // ds_read_b32 v5, v3
+    w.push(sopp(0x02, -8));         // s_branch -8 -> block 1
+    // Block 3 (exit, reachable after divergent Jump back-edge):
+    w.extend(ds(0x36, 4, 3, 0, 0)); // ds_read_b32 v4, v3
+    w.extend(store(4, 3, 0));
+
+    let native = native_with(&w, false, 32, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let all = lower::all_lane_blocks_of(&st).expect("all_lane_blocks");
+    assert_eq!(all.len(), 4, "expected entry, loop header/exit, latch, exit");
+    assert!(all[0], "entry block must be all-lane");
+    assert!(!all[1], "divergent multi-block loop exit branch must NOT be all-lane");
+    assert!(!all[2], "divergent multi-block loop latch must NOT be all-lane");
+    assert!(all[3], "post-loop exit block strictly post-dominates loop exit branch");
+    assert_eq!(lower::branches_around(&st, &[1]), Some(vec![1]));
+    assert_eq!(lower::branches_around(&st, &[2]), Some(vec![1]));
+
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let raw = lower::lower(&parts).expect("raw lower");
+    assert!(
+        !raw.barrier_modes.is_empty() && raw.barrier_modes.iter().all(|&m| m == 8),
+        "un-widened divergent Jump-latch loop + post-loop LDS must emit only barrier(80, 8), got {:?}",
+        raw.barrier_modes
+    );
+
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit widened multi-block loop");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(32)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        })
+        .expect("dispatch widened multi-block loop");
+    for t in 0..32usize {
+        assert_eq!(out[0][t], 3, "multi-block loop lane {t}");
+    }
+}
+
+/// R34: Acyclic per-lane branches retain exact strict post-dominance behavior:
+/// branch header and post-dominating merge remain all-lane while taken arm is divergent.
+#[test]
+fn acyclic_lane_branch_keeps_branch_and_merge_all_lane() {
+    let mut w: Vec<u32> = vec![
+        // Block 0 (entry + acyclic per-lane branch):
+        vop1(0x01, 1, k(0)), // v_mov_b32 v1, 0
+        vopc(0xC4, k(16), 0), // v_cmp_gt_u32 vcc_lo, 16, v0 (v0 < 16)
+        sopp(0x06, 1),        // s_cbranch_vccz +1 -> block 2 (merge)
+        // Block 1 (taken arm):
+        vop1(0x01, 1, k(7)), // v_mov_b32 v1, 7
+    ];
+    // Block 2 (merge):
+    w.extend(store(1, 0, 0));
+
+    let native = native_with(&w, false, 32, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let all = lower::all_lane_blocks_of(&st).expect("all_lane_blocks");
+    assert_eq!(all, vec![true, false, true]);
+    assert_eq!(lower::branches_around(&st, &[0]), Some(vec![]));
+    assert_eq!(lower::branches_around(&st, &[1]), Some(vec![0]));
+    assert_eq!(lower::branches_around(&st, &[2]), Some(vec![]));
+}

@@ -729,7 +729,13 @@ fn emit_any_inner(
         Ok((_, wave)) => *wave == Some(64),
         Err(e) => matches!(e, ShaderError::Unsupported { .. }),
     };
-    let prefer_paired_hwrt = has_bvh && matches!(&r, Ok((shader, _)) if !shader.hw_rt_ray_query);
+    let has_bvh_empty = |sh: &HostShader| {
+        sh.user_data
+            .iter()
+            .any(|u| matches!(u.root, RootType::Other(code) if code == USER_BVH_EMPTY))
+    };
+    let prefer_paired_hwrt = has_bvh
+        && matches!(&r, Ok((shader, _)) if !shader.hw_rt_ray_query || has_bvh_empty(shader));
     if (refused || prefer_paired_hwrt)
         && native.stage == HwStage::Cs
         && native.wave64
@@ -741,15 +747,25 @@ fn emit_any_inner(
             match &again {
                 Ok((sh, wave)) => {
                     eprintln!(
-                        "WAVE64-RETRY paired lanes: wave {wave:?} hw_rt={}",
-                        sh.hw_rt_ray_query
+                        "WAVE64-RETRY paired lanes: wave {wave:?} hw_rt={} bvh_empty={}",
+                        sh.hw_rt_ray_query,
+                        has_bvh_empty(sh)
                     )
                 }
                 Err(e) => eprintln!("WAVE64-RETRY paired lanes: {e}"),
             }
         }
         if let Ok((shader, _)) = again {
-            if refused || shader.hw_rt_ray_query {
+            let better_hwrt = match &r {
+                Ok((prev, _)) => {
+                    (!prev.hw_rt_ray_query && shader.hw_rt_ray_query)
+                        || (has_bvh_empty(prev)
+                            && shader.hw_rt_ray_query
+                            && !has_bvh_empty(&shader))
+                }
+                Err(_) => true,
+            };
+            if refused || better_hwrt {
                 return Ok(shader);
             }
         }
@@ -846,6 +862,38 @@ fn emit_forms(
                         return again;
                     }
                     lower::take_needs();
+                }
+                // When full Wave32 folding widened BVH-internal branches and prevented HW-RT
+                // lifting, retry widening only branches enclosing live non-BVH LDS/barriers
+                // so post-trace LDS blocks still converge with `barrier(80, 9)`.
+                if has_bvh {
+                    let excluded = lower::hw_rt_lifted_blocks(native, p, st, io, res);
+                    if !excluded.is_empty() {
+                        let req_live = fold::wave32_required_wide_excluding(p, st, &excluded);
+                        if !req_live.is_empty()
+                            && !req_live.is_subset(&st.wide)
+                            && let Ok(st_wide) =
+                                fold::structure_wave32_wide_excluding_fixpoint(p, &req_live, &excluded)
+                            && let Ok(res_wide) =
+                                resource::track(p, &native.layout, native.stage, Some(&st_wide))
+                        {
+                            let again = emit_program_plain(c, native, p, &st_wide, io, &res_wide);
+                            if why {
+                                match &again {
+                                    Ok((sh, wave)) => eprintln!(
+                                        "WAVE32-FOLD-LIVE {} wave-wide branches (non-BVH LDS): wave {wave:?} hw_rt={}",
+                                        st_wide.wide.len(),
+                                        sh.hw_rt_ray_query
+                                    ),
+                                    Err(e) => eprintln!("WAVE32-FOLD-LIVE fallback: {e}"),
+                                }
+                            }
+                            if matches!(&again, Ok((sh, _)) if sh.hw_rt_ray_query) {
+                                return again;
+                            }
+                            lower::take_needs();
+                        }
+                    }
                 }
             }
         } else if lower::host_max_wave() == 32
@@ -966,19 +1014,6 @@ fn emit_forms(
                 None
             }
         };
-        let forms = [
-            ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
-            ("without skips", form("without skips", ir::without_skips(p, false))),
-        ];
-        for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                report(name, &again);
-                if done(&again) {
-                    return again;
-                }
-            }
-        }
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         let single_wave_group = matches!(
             native.io,
@@ -997,6 +1032,39 @@ fn emit_forms(
             None if single_wave_group => Some(WidenPolicy::SafeSingleWave),
             None => None,
         };
+        // Exact zero-barrier allocation idiom on the untouched program first.
+        if local_on && !exact_only && idiom(p, st) {
+            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+            report("local waves (idiom)", &local);
+            if done(&local) {
+                return local;
+            }
+        }
+        // Prefer exact paired-lane lowering on the untouched CFG before stripping skips
+        // (`without_early_outs` / `without_skips` / `deep`), which otherwise converts
+        // Wave64 cross-lane operations into 20-115 LDS-exchange `barrier(9)` sites per
+        // shader and runs skipped branches with masked lanes.
+        if wide_option.as_deref() != Some(std::ffi::OsStr::new("1"))
+            && let Some(again) = try_paired_exact("paired lanes, before skip-stripping")
+        {
+            if wide_policy.is_some() {
+                PAIRED_BEFORE_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return again;
+        }
+        let forms = [
+            ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
+            ("without skips", form("without skips", ir::without_skips(p, false))),
+        ];
+        for (name, f) in &forms {
+            if let Some((p, st, io, res)) = f {
+                let again = emit_program(c, native, p, st, io, res);
+                report(name, &again);
+                if done(&again) {
+                    return again;
+                }
+            }
+        }
         // Where an approximate form below translates the program, the paired form
         // ([`paired`]) is tried first: it runs each console wave as one host wave and gives
         // what the console's 64 lanes compute, at no barrier but the entry's; the approximate
@@ -1066,16 +1134,12 @@ fn emit_forms(
             if !local_on || exact_only {
                 continue;
             }
-            if idiom(p, st) == exact {
+            if !exact && idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(&format!("local waves ({})", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                report("local waves (APPROXIMATE)", &local);
                 if done(&local) {
-                    return if exact {
-                        local
-                    } else {
-                        try_paired_exact("paired lanes, before an approximate form")
-                            .unwrap_or(local)
-                    };
+                    return try_paired_exact("paired lanes, before an approximate form")
+                        .unwrap_or(local);
                 }
             }
             for (name, f) in &forms {

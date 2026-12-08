@@ -207,6 +207,50 @@ pub(super) fn structure_wave32_wide_fixpoint(
     structure::structure_wide(p, &wide)
 }
 
+/// Minimal wave-wide branch set enclosing live divergent LDS/`s_barrier` blocks
+/// outside `excluded` (e.g. blocks eliminated by HW-RT `RayQuery` lifting),
+/// without widening branches inside `excluded`.
+pub(super) fn wave32_required_wide_excluding(
+    p: &Program,
+    st: &Structured,
+    excluded: &HashSet<usize>,
+) -> HashSet<usize> {
+    let div: Vec<usize> = divergent_lds_or_barrier_blocks(p, st)
+        .into_iter()
+        .filter(|b| !excluded.contains(b))
+        .collect();
+    if div.is_empty() {
+        return HashSet::new();
+    }
+    let Some(around) = super::lower::branches_around(st, &div) else {
+        return HashSet::new();
+    };
+    around
+        .into_iter()
+        .filter(|b| !excluded.contains(b))
+        .collect()
+}
+
+/// Fixpoint variant of [`structure_wave32_wide_fixpoint`] that only widens
+/// branches enclosing live divergent LDS/`s_barrier` blocks outside `excluded`.
+pub(super) fn structure_wave32_wide_excluding_fixpoint(
+    p: &Program,
+    seed: &HashSet<usize>,
+    excluded: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
+    let mut wide = seed.clone();
+    let max_iters = p.blocks.len().saturating_add(1).min(32);
+    for _ in 0..max_iters {
+        let st = structure::structure_wide(p, &wide)?;
+        let extra = wave32_required_wide_excluding(p, &st, excluded);
+        if extra.is_subset(&wide) {
+            return Ok(st);
+        }
+        wide.extend(extra);
+    }
+    structure::structure_wide(p, &wide)
+}
+
 /// Whether `p` has any `s_barrier` inside a per-lane branch region under `st`
 /// (which would otherwise lose its thread-group sync bit in `fence_only`).
 pub(super) fn has_divergent_barrier(p: &Program, st: &Structured) -> bool {
