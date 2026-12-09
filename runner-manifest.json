@@ -29,7 +29,7 @@
     "default_shader_pack": "cache/translated_shaders_rtx4070/shaders_rtx4070.pcshp",
     "fallback_shader_pack_name": "shaders_rtx4070.pcshp",
     "default_pso_cache_dir": "cache/translated_shaders_rtx4070",
-    "default_bcpack_cache_dir": "../boxpcxs/cache/bcpack_v3",
+    "default_bcpack_cache_dir": "cache/bcpack_v3",
     "work_dir": "runner/work",
     "work_override_root": "runner/build",
     "report_dir": "runner/build",

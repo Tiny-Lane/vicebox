@@ -45,6 +45,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 `../boxpcxs-runner` uses `./runner-manifest.json` for launch, playtest, telemetry, and PSO prewarming. Generate the shader pack before launching or prewarming against a clean cache. The manifest uses `cache/translated_shaders_rtx4070/` for both the pack and the generated PSO cache. See the [shader transcoder guide](tools/shader_cache_transcoder/README.md).
 
+Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
+BCPack results. Keep `data.bin` and `index.bin` together when relocating an
+existing cache. The launcher accepts an absolute path override via
+`PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`.
+
 ```powershell
 # One-click playable launch (NoDebugger + NoDebugLayer + NoTrace + KB/Mouse pass-through)
 pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action play
