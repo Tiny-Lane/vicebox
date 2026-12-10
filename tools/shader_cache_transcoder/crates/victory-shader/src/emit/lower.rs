@@ -503,35 +503,6 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
-/// Precomputed SSA use lists (`Value` -> reading phis and reading instructions)
-/// for O(1) forward def-use queries during lowering.
-struct Readers {
-    phis: HashMap<Value, Vec<Value>>,
-    insts: HashMap<Value, Vec<(usize, usize)>>,
-}
-
-impl Readers {
-    fn from_program(p: &Program) -> Self {
-        let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
-        };
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &a in &phi.args {
-                    r.phis.entry(a).or_default().push(phi.value);
-                }
-            }
-            for (i, at) in block.insts.iter().enumerate() {
-                for &(_, v) in &at.reads {
-                    r.insts.entry(v).or_default().push((b, i));
-                }
-            }
-        }
-        r
-    }
-}
-
 /// Classification of a 32-bit (`!d16`) four-channel `image_store`.
 enum ImageStoreKind {
     /// Every channel is proven integer/bit-packed (or constant zero, with at
@@ -717,8 +688,6 @@ struct Lower<'a> {
     balloting: HashSet<Value>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
-    /// Precomputed SSA use lists for forward integer-use queries.
-    readers: Readers,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1896,7 +1865,6 @@ impl<'a> Lower<'a> {
                         .chain(block.phis.iter().map(move |phi| (phi.value, b)))
                 })
                 .collect(),
-            readers: Readers::from_program(p),
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -11881,9 +11849,7 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = op == 66 && self.image_load_read_as_int(inst);
-        let load_props = if int_load { (props.0, 0x405) } else { props };
-        let h = self.handle(site, src, false, load_props)?;
+        let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
@@ -12359,20 +12325,14 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            if int_load {
-                let i32t = self.s.t.i32;
-                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)
-            } else {
-                self.s.op(
-                    c,
-                    "textureLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    66,
-                    &args,
-                )
-            }
+            self.s.op(
+                c,
+                "textureLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                66,
+                &args,
+            )
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -12399,8 +12359,6 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
                 }
-            } else if int_load {
-                x
             } else {
                 self.as_int(x)
             });
@@ -12695,9 +12653,6 @@ impl<'a> Lower<'a> {
                         return false;
                     }
                 }
-                Fields::Image { .. } if self.image_load_read_as_int(w) => {
-                    saw_int = true;
-                }
                 _ => return false,
             }
         }
@@ -12801,81 +12756,6 @@ impl<'a> Lower<'a> {
         } else {
             ImageStoreKind::Float
         }
-    }
-
-    /// Declaring integer textures (`R32_UINT`, `R16_UINT`, `R8_UINT`, ...) with
-    /// `ElementType::F32` (`0x409`) and `textureLoad.f32` can corrupt or flush
-    /// integer/subnormal texels (shadow masks, material masks, tiled light
-    /// grids, packed radiance words). When every consumer of the loaded
-    /// value(s) is integer-only (after following type-neutral moves, selects,
-    /// and bitwise/lane-shuffle passthroughs), lower the load with
-    /// `ElementType::U32` (`0x405`) and `textureLoad.i32` instead.
-    fn image_load_read_as_int(&self, inst: &Inst) -> bool {
-        let Fields::Image {
-            data: Operand::Vector { reg, .. },
-            dmask,
-            d16,
-            ..
-        } = &inst.fields
-        else {
-            return false;
-        };
-        if *d16 || !matches!(inst.name(), "image_load" | "image_load_mip") {
-            return false;
-        }
-        let count = dmask.count_ones() as u8;
-        if count == 0 {
-            return false;
-        }
-        let p = self.x.p;
-        let r = &self.readers;
-        let mut seen = HashSet::new();
-        let mut work = Vec::new();
-        for k in 0..count {
-            if let Some(v) = inst.write(Reg::V(reg + k))
-                && seen.insert(v)
-            {
-                work.push(v);
-            }
-        }
-        if work.is_empty() {
-            return false;
-        }
-        let mut saw_int = false;
-        while let Some(val) = work.pop() {
-            for &phi in r.phis.get(&val).into_iter().flatten() {
-                if seen.insert(phi) {
-                    work.push(phi);
-                }
-            }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
-                let u = &p.blocks[b].insts[i];
-                let operands = crate::ir::operand_reads(p, u);
-                let regs: Vec<Reg> = u
-                    .reads
-                    .iter()
-                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
-                    .map(|rd| rd.0)
-                    .collect();
-                if regs.is_empty() {
-                    continue;
-                }
-                if is_type_neutral_passthrough(u, &regs) {
-                    for &(wr, w) in &u.writes {
-                        if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
-                            work.push(w);
-                        }
-                    }
-                    continue;
-                }
-                if is_int_only_consumer(u, &regs) {
-                    saw_int = true;
-                    continue;
-                }
-                return false;
-            }
-        }
-        saw_int
     }
 
     /// Classifies whether a `d16` `image_store`'s packed data VGPRs (`reg`, `reg+1`)
@@ -14511,6 +14391,14 @@ fn is_valu_int_producer(name: &str, src: &[Operand]) -> bool {
     if name.starts_with("v_cmp") {
         return false;
     }
+    // RDNA2 emits unsigned 32-bit min/max/med3 for non-negative IEEE-754 floats
+    // (e.g. `CS_MinMax_Float_*`), so these must not classify a UAV store as integer.
+    if matches!(
+        name,
+        "v_min_u32" | "v_max_u32" | "v_min3_u32" | "v_max3_u32" | "v_med3_u32"
+    ) {
+        return false;
+    }
     if matches!(
         name,
         "v_or3_b32"
@@ -14541,7 +14429,8 @@ fn is_valu_int_producer(name: &str, src: &[Operand]) -> bool {
 }
 
 /// Whether SOP instruction `name` with `src` unambiguously produces an integer
-/// or bit-packed scalar word.
+/// or bit-packed scalar word (excluding `s_min_u32`/`s_max_u32`, which RDNA2
+/// also uses on non-negative IEEE-754 float bits).
 fn is_sop_int_producer(name: &str, src: &[Operand]) -> bool {
     if name == "s_or_b32" {
         return !src.contains(&Operand::Literal(0x8000_0000));
@@ -14568,8 +14457,6 @@ fn is_sop_int_producer(name: &str, src: &[Operand]) -> bool {
             | "s_sub_u32"
             | "s_sub_i32"
             | "s_mul_i32"
-            | "s_min_u32"
-            | "s_max_u32"
             | "s_min_i32"
             | "s_max_i32"
             | "s_lshl1_add_u32"
@@ -14580,200 +14467,6 @@ fn is_sop_int_producer(name: &str, src: &[Operand]) -> bool {
             | "s_pack_lh_b32_b16"
             | "s_pack_hh_b32_b16"
     )
-}
-
-fn operand_has_reg(op: Operand, r: Reg) -> bool {
-    match (op, r) {
-        (Operand::Vector { reg, dwords }, Reg::V(v)) => {
-            v >= reg && v < reg.saturating_add(dwords)
-        }
-        (Operand::Scalar { code, dwords }, Reg::S(s)) => {
-            s >= code && s < code.saturating_add(dwords)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
-/// ops to `regs` without implying either float or integer interpretation on its
-/// own.
-fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
-    let name = u.name();
-    match &u.fields {
-        Fields::Valu(v) => {
-            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
-                return false;
-            }
-            if matches!(
-                name,
-                "v_readlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32"
-            ) {
-                return v.src.first().is_some_and(|&s0| {
-                    regs.iter().all(|&r| operand_has_reg(s0, r))
-                }) && !v.src.iter().skip(1).any(|&s| {
-                    regs.iter().any(|&r| operand_has_reg(s, r))
-                });
-            }
-            matches!(
-                name,
-                "v_mov_b32"
-                    | "v_cndmask_b32"
-                    | "v_readfirstlane_b32"
-                    | "v_and_b32"
-                    | "v_or_b32"
-                    | "v_xor_b32"
-                    | "v_not_b32"
-                    | "v_or3_b32"
-                    | "v_xor3_b32"
-                    | "v_and_or_b32"
-                    | "v_bfi_b32"
-            )
-        }
-        Fields::Sop { .. } => matches!(
-            name,
-            "s_mov_b32"
-                | "s_cmov_b32"
-                | "s_cselect_b32"
-                | "s_and_b32"
-                | "s_andn2_b32"
-                | "s_or_b32"
-                | "s_orn2_b32"
-                | "s_xor_b32"
-                | "s_xnor_b32"
-                | "s_nand_b32"
-                | "s_nor_b32"
-                | "s_not_b32"
-        ),
-        Fields::Ds { addr, data, .. } => {
-            matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
-                && regs.iter().all(|&r| {
-                    data.iter().any(|&d| operand_has_reg(d, r))
-                        && !addr.is_some_and(|a| operand_has_reg(a, r))
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Whether `u` consumes `regs` unambiguously as integer data (integer ALU,
-/// integer compare/convert, bit shift/extract, or memory address/coordinate).
-fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
-    let name = u.name();
-    match &u.fields {
-        Fields::Valu(v) => {
-            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
-                return false;
-            }
-            if matches!(
-                name,
-                "v_readlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32"
-            ) {
-                return v.src.iter().skip(1).any(|&s| {
-                    regs.iter().all(|&r| operand_has_reg(s, r))
-                }) && !v.src.first().is_some_and(|&s0| {
-                    regs.iter().any(|&r| operand_has_reg(s0, r))
-                });
-            }
-            const INT_SUFFIXES: &[&str] = &[
-                "_u32", "_i32", "_u16", "_i16", "_u24", "_i24", "_u8", "_i8", "_u64", "_i64",
-                "_ubyte0", "_ubyte1", "_ubyte2", "_ubyte3",
-            ];
-            if INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return true;
-            }
-            matches!(
-                name,
-                "v_lshlrev_b32"
-                    | "v_lshlrev_b16"
-                    | "v_lshlrev_b64"
-                    | "v_lshrrev_b32"
-                    | "v_lshrrev_b16"
-                    | "v_lshrrev_b64"
-                    | "v_lshl_or_b32"
-                    | "v_bfm_b32"
-                    | "v_bfrev_b32"
-                    | "v_ffbl_b32"
-                    | "v_bcnt_u32_b32"
-                    | "v_alignbit_b32"
-                    | "v_alignbyte_b32"
-                    | "v_perm_b32"
-            )
-        }
-        Fields::Sop { .. } => {
-            const SOP_INT_SUFFIXES: &[&str] = &["_u32", "_i32", "_u64", "_i64"];
-            if SOP_INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return true;
-            }
-            matches!(
-                name,
-                "s_lshl_b32"
-                    | "s_lshr_b32"
-                    | "s_lshl_b64"
-                    | "s_lshr_b64"
-                    | "s_bitcmp0_b32"
-                    | "s_bitcmp1_b32"
-                    | "s_bitset0_b32"
-                    | "s_bitset1_b32"
-                    | "s_ff0_i32_b32"
-                    | "s_ff1_i32_b32"
-                    | "s_bcnt0_i32_b32"
-                    | "s_bcnt1_i32_b32"
-                    | "s_flbit_i32_b32"
-            )
-        }
-        Fields::Image {
-            addr,
-            data,
-            rsrc,
-            sampler,
-            ..
-        } => {
-            (matches!(name, "image_load" | "image_load_mip" | "image_store")
-                || name.starts_with("image_atomic_"))
-                && regs.iter().all(|&r| {
-                    addr.iter().any(|&a| operand_has_reg(a, r))
-                        && !operand_has_reg(*data, r)
-                        && !operand_has_reg(*rsrc, r)
-                        && !sampler.is_some_and(|s| operand_has_reg(s, r))
-                })
-        }
-        Fields::Buffer {
-            addr,
-            soffset,
-            data,
-            rsrc,
-            ..
-        } => regs.iter().all(|&r| {
-            (operand_has_reg(*addr, r) || operand_has_reg(*soffset, r))
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-                && !operand_has_reg(*rsrc, r)
-        }),
-        Fields::Ds { addr, data, .. } => regs.iter().all(|&r| {
-            addr.is_some_and(|a| operand_has_reg(a, r))
-                && !data.iter().any(|&d| operand_has_reg(d, r))
-        }),
-        Fields::Smem {
-            soffset,
-            base,
-            data,
-            ..
-        } => regs.iter().all(|&r| {
-            operand_has_reg(*soffset, r)
-                && !operand_has_reg(*base, r)
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-        }),
-        Fields::Flat {
-            addr,
-            saddr,
-            data,
-            ..
-        } => regs.iter().all(|&r| {
-            (addr.is_some_and(|a| operand_has_reg(a, r))
-                || saddr.is_some_and(|s| operand_has_reg(s, r)))
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-        }),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
