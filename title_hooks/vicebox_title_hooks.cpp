@@ -56,36 +56,43 @@ HRESULT __cdecl ReserveTitleDisplayMemory(SIZE_T bytes, void** memory) noexcept
         return E_POINTER;
     }
     *memory = nullptr;
-    const auto* image = reinterpret_cast<const unsigned char*>(pc_compat::runtime_context::TitleModule());
-    if (!image) {
-        return E_NOTIMPL;
-    }
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) {
-        return E_NOTIMPL;
-    }
-    const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
-    if (pe->Signature != IMAGE_NT_SIGNATURE ||
-        pe->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        pe->FileHeader.TimeDateStamp != kBuildTimestamp ||
-        pe->OptionalHeader.SizeOfImage != kImageSize ||
-        std::memcmp(image + kAllocatorRva, kAllocatorEntry.data(), kAllocatorEntry.size()) != 0) {
+    const auto range = pc_compat::runtime_context::TitleImageRange();
+    if (!range || range.size != kImageSize) {
         return E_NOTIMPL;
     }
 
+    static_assert(kAllocatorRva + kAllocatorEntry.size() <= kImageSize);
+    static_assert(kDisplayCallbackRva < kImageSize);
+    static_assert(kDisplayAllocatorHeadRva + sizeof(void*) <= kImageSize);
+    static_assert(kDisplayArenaBaseRva + sizeof(SIZE_T) <= kImageSize);
+    const auto* image = reinterpret_cast<const unsigned char*>(range.base);
     const CallbackEntry* head = nullptr;
     CallbackEntry entry{};
     std::array<SIZE_T, 2> arena{};
-    if (!::ReadProcessMemory(::GetCurrentProcess(), image + kDisplayAllocatorHeadRva, &head, sizeof(head), nullptr) ||
-        !head ||
-        !::ReadProcessMemory(::GetCurrentProcess(), head, &entry, sizeof(entry), nullptr) ||
-        entry.callback != image + kDisplayCallbackRva ||
-        !entry.arena ||
-        !::ReadProcessMemory(::GetCurrentProcess(), entry.arena, arena.data(), sizeof(arena), nullptr)) {
-        return E_NOTIMPL;
-    }
     SIZE_T arenaBase = 0u;
-    if (!::ReadProcessMemory(::GetCurrentProcess(), image + kDisplayArenaBaseRva, &arenaBase, sizeof(arenaBase), nullptr)) {
+    // The title owns these records. A stale callback/arena pointer must fail
+    // the probe without taking down the in-process runtime.
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        if (dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) {
+            return E_NOTIMPL;
+        }
+        const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        if (pe->FileHeader.TimeDateStamp != kBuildTimestamp ||
+            std::memcmp(image + kAllocatorRva, kAllocatorEntry.data(), kAllocatorEntry.size()) != 0) {
+            return E_NOTIMPL;
+        }
+        std::memcpy(&head, image + kDisplayAllocatorHeadRva, sizeof(head));
+        if (!head) {
+            return E_NOTIMPL;
+        }
+        std::memcpy(&entry, head, sizeof(entry));
+        if (entry.callback != image + kDisplayCallbackRva || !entry.arena) {
+            return E_NOTIMPL;
+        }
+        std::memcpy(arena.data(), entry.arena, sizeof(arena));
+        std::memcpy(&arenaBase, image + kDisplayArenaBaseRva, sizeof(arenaBase));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return E_NOTIMPL;
     }
     if (arena[0] < arenaBase || arena[0] - arenaBase > arena[1]) {
