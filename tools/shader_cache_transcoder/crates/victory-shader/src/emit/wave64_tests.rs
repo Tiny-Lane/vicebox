@@ -807,6 +807,44 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
     }
 }
 
+/// Wide dispatch (P04): with `VICTORY_WIDE_DISPATCH` on, a counted compute
+/// program's X group id carries the host segment-offset word
+/// (`USER_DISPATCH_GROUP_OFFSET_X` in its user data, the host's capability
+/// gate for splitting wide dispatches); off, no such word is requested and
+/// group ids are the host wave's own.
+#[test]
+fn wide_dispatch_offset_word_present_only_when_on() {
+    let native = native(&[
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7e04_0281, // v_mov_b32 v2, 1
+        0xe0c8_1000, 0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 offen
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let lowered_wide = |on: bool| {
+        let was = lower::TEST_WIDE_DISPATCH.replace(Some(on));
+        let out = lowered_counted(&native, &p, &HashSet::new(), 64, true);
+        lower::TEST_WIDE_DISPATCH.set(was);
+        out
+    };
+    let off = lowered_wide(false).unwrap();
+    assert!(
+        !off.user_data.iter().any(|u| u.root == RootType::Other(super::USER_DISPATCH_GROUP_OFFSET_X)),
+        "offset word requested with VICTORY_WIDE_DISPATCH off"
+    );
+    let on = lowered_wide(true).unwrap();
+    let offset = on
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_GROUP_OFFSET_X))
+        .expect("USER_DISPATCH_GROUP_OFFSET_X");
+    assert_eq!((offset.slot, offset.dword), (0, 0));
+    // The counted limit word stays present either way.
+    assert!(on
+        .user_data
+        .iter()
+        .any(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X)));
+}
+
 /// One console wave of 64 threads, thread t holding t + 1. A branch on s0 (the wave's) picks
 /// `WaveActiveMax` (s0 not 0) or `WaveActiveMin`, and the two reductions share their end:
 /// each arm saves EXEC and reduces up to the read of lane 32, the join reads lane 0 and

@@ -263,6 +263,21 @@ thread_local! {
     /// (Coder W) Tests' choices for [`fault_note_once`] and [`base_reuse`].
     pub(super) static TEST_FAULT_NOTE_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_BASE_REUSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`wide_dispatch_on`], for its thread only.
+    pub(super) static TEST_WIDE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_WIDE_DISPATCH=0` disables wide-dispatch segmentation support:
+/// X group ids are then emitted without the host segment-offset word
+/// ([`super::shader::USER_DISPATCH_GROUP_OFFSET_X`]), and the host must not
+/// split wide dispatches of such programs. On by default.
+pub fn wide_dispatch_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_DISPATCH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_DISPATCH").is_none_or(|v| v != "0"))
 }
 
 /// (Coder W) `VICTORY_FAULT_NOTE_ONCE=1`: the fault note of an access to title memory by
@@ -2674,7 +2689,7 @@ impl<'a> Lower<'a> {
             let original = self.s.entry;
             let width = self.s.threads.expect("compute thread count")[0];
             let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
-            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            let Val::I32(group) = self.group_id_x() else {
                 unreachable!()
             };
             let Val::I32(thread) = self.thread_id(0) else {
@@ -3094,6 +3109,7 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
+            Input::GroupId(0) => return self.group_id_x(),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             // Bits 0-5 the group's console waves, 6-11 this wave's index
             // among them (as Mesa reads `tg_size`).
@@ -3173,6 +3189,23 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// The X group id as the console numbers it: the host wave's own group
+    /// plus, when wide dispatch is on, the segment offset word the host sets
+    /// per segment ([`super::shader::USER_DISPATCH_GROUP_OFFSET_X`], 0 for
+    /// ordinary dispatches). Requesting the word registers it in the
+    /// program's user data, which is the host's capability gate.
+    fn group_id_x(&mut self) -> Val {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        if !wide_dispatch_on() {
+            return Val::I32(g);
+        }
+        let offset = self.host_word(RootType::Other(super::shader::USER_DISPATCH_GROUP_OFFSET_X), 0, 0);
+        let entry = self.s.entry;
+        Val::I32(self.s.m.bin(entry, Bin::Add, g, offset))
     }
 
     /// A component of a compute thread or group id, read in the entry block.

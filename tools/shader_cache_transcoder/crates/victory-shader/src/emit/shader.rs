@@ -118,6 +118,14 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// reading title memory, answering empty box children or a triangle miss while
 /// preserving all shader outputs; zero: full BVH traversal).
 pub const USER_BVH_EMPTY: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets per dispatch
+/// segment: the X group offset of this segment when a wide X dispatch
+/// (more groups than the host per-axis limit) is split into host-legal
+/// segments (0 for ordinary dispatches). Programs add it to every X group
+/// id they read so group and dispatch thread ids stay global. Its presence
+/// in a lowered program's user data is the wide-dispatch capability gate:
+/// the host must not segment dispatches of programs that lack the word.
+pub const USER_DISPATCH_GROUP_OFFSET_X: u32 = 0x109;
 
 /// Base synthetic root SRV slot (`t230..=t241` in [`ROOT_CBV_SPACE`]) for
 /// hardware raytracing acceleration structures (`RaytracingAccelerationStructure`)
