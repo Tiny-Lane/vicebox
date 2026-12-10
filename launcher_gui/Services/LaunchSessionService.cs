@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Text;
 using PcCompatLauncher.Models;
@@ -75,21 +74,18 @@ public sealed class LaunchSessionService : IDisposable
         StartProcessInternal(psi, SessionKind.Launch, stop);
     }
 
-    public void StartPrecompile(LauncherSettings settings, int jobs = 0, bool forceRebuild = false)
+    public void StartPrecompile(LauncherSettings settings)
     {
         if (!File.Exists(_paths.PrecompileScriptPath))
         {
             throw new FileNotFoundException("Precompile script not found.", _paths.PrecompileScriptPath);
         }
         string shaderPack = _paths.ResolveShaderPack(settings.TranslatedShaderPack);
-        if (!forceRebuild)
+        if (shaderPack.Length == 0)
         {
-            if (shaderPack.Length == 0)
-            {
-                throw new FileNotFoundException("No translated shader pack is available for native prewarm.");
-            }
-            _paths.CheckRuntimeBeforePrecompile();
+            throw new FileNotFoundException("No translated shader pack is available for native prewarm.");
         }
+        _paths.CheckRuntimeBeforePrecompile();
 
         ProcessStartInfo psi = new()
         {
@@ -111,30 +107,14 @@ public sealed class LaunchSessionService : IDisposable
         psi.ArgumentList.Add("-RuntimeBin");
         psi.ArgumentList.Add(_paths.BinDir);
         psi.Environment["BOXPCXS_ROOT"] = _paths.BoxPcXsRoot;
-        // Omit -Jobs when jobs <= 0 so Precompile-Shaders.ps1 auto-scales worker count.
-        if (jobs > 0)
-        {
-            int clampedJobs = Math.Clamp(jobs, 1, 8);
-            psi.ArgumentList.Add("-Jobs");
-            psi.ArgumentList.Add(clampedJobs.ToString(CultureInfo.InvariantCulture));
-        }
-
-        if (shaderPack.Length > 0)
-        {
-            psi.ArgumentList.Add("-PackPath");
-            psi.ArgumentList.Add(shaderPack);
-        }
+        psi.ArgumentList.Add("-PackPath");
+        psi.ArgumentList.Add(shaderPack);
 
         string psoCacheDir = _paths.ResolvePsoCacheDir(settings.PsoCacheDir);
         if (psoCacheDir.Length > 0)
         {
             psi.ArgumentList.Add("-OutDir");
             psi.ArgumentList.Add(psoCacheDir);
-        }
-
-        if (forceRebuild)
-        {
-            psi.ArgumentList.Add("-Force");
         }
 
         StartProcessInternal(psi, SessionKind.Precompile);
