@@ -1,5 +1,7 @@
 #include "vicebox_hooks.h"
+#include "common/pc_compat_config.h"
 #include "common/runtime_context.h"
+#include "common/srw_lock.h"
 
 #include <algorithm>
 #include <array>
@@ -77,22 +79,12 @@ struct TitleFfxHookState {
     std::atomic<bool>          installed{false};
     std::atomic<bool>          rtPoolInstalled{false};
     std::atomic<int32_t>       verifiedHost{0}; // 0=unknown, 1=verified, -1=mismatch
-    const BoxPcXsFfxHostApiV1* host = nullptr;
-    uint8_t*                   moduleBase = nullptr;
-    uint8_t*                   siteGetDefaultMode = nullptr;
-    uint8_t*                   siteGetRenderRes = nullptr;
-    uint8_t*                   siteAllocRtPool = nullptr;
-    uint8_t                    origGetDefaultMode[kJumpStubBytes]{};
-    uint8_t                    origGetRenderRes[kJumpStubBytes]{};
-    uint8_t                    origAllocRtPool[kJumpStubBytes]{};
-    uint8_t*                   pInitFlag = nullptr;
-    uint32_t*                  pCaps = nullptr;
-    PfnProbeUpscalerCaps       fnProbeCaps = nullptr;
-    PfnIsXboxSeriesS           fnIsXboxSeriesS = nullptr;
-    PfnAllocRtPoolBacking      fnAllocRtPoolBacking = nullptr;
+    std::atomic<const BoxPcXsFfxHostApiV1*> host{nullptr};
+    std::atomic<uint8_t*>       moduleBase{nullptr};
 };
 
 TitleFfxHookState g_ffx{};
+SRWLOCK g_verifyTitleLock = SRWLOCK_INIT;
 
 constexpr float QualityPresetToRatio(uint32_t preset) noexcept
 {
@@ -188,15 +180,21 @@ bool IsVerifiedTitleHost(uint8_t*& outBase) noexcept
     outBase = nullptr;
     const int32_t cached = g_ffx.verifiedHost.load(std::memory_order_acquire);
     if (cached > 0) {
-        outBase = g_ffx.moduleBase;
+        outBase = g_ffx.moduleBase.load(std::memory_order_relaxed);
         return outBase != nullptr;
     }
     if (cached < 0) {
         return false;
     }
+    const pc_compat::SrwExclusiveGuard lock(g_verifyTitleLock);
+    const int32_t verified = g_ffx.verifiedHost.load(std::memory_order_acquire);
+    if (verified != 0) {
+        outBase = verified > 0 ? g_ffx.moduleBase.load(std::memory_order_relaxed) : nullptr;
+        return outBase != nullptr;
+    }
     HMODULE exeMod = pc_compat::runtime_context::TitleModule();
     if (!exeMod) {
-        g_ffx.verifiedHost.store(-1, std::memory_order_release);
+        // The hosted title may not have been mapped yet. Keep verification pending.
         return false;
     }
     auto* base = reinterpret_cast<uint8_t*>(exeMod);
@@ -217,75 +215,50 @@ bool IsVerifiedTitleHost(uint8_t*& outBase) noexcept
         g_ffx.verifiedHost.store(-1, std::memory_order_release);
         return false;
     }
-    g_ffx.moduleBase = base;
+    g_ffx.moduleBase.store(base, std::memory_order_release);
     g_ffx.verifiedHost.store(1, std::memory_order_release);
     outBase = base;
     return true;
 }
 
-bool WriteJumpStub(uint8_t* target, const void* destFn, uint8_t (&savedOrig)[kJumpStubBytes]) noexcept
+std::array<uint8_t, kJumpStubBytes> BuildJumpStub(const void* destFn) noexcept
 {
-    if (!target || !destFn) {
-        return false;
-    }
-    DWORD oldProt = 0u;
-    if (!::VirtualProtect(target, kJumpStubBytes, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
-    }
-    std::memcpy(savedOrig, target, kJumpStubBytes);
     const uint64_t addr = reinterpret_cast<uint64_t>(destFn);
-    uint8_t stub[kJumpStubBytes]{};
+    std::array<uint8_t, kJumpStubBytes> stub{};
     stub[0] = 0x48u;
     stub[1] = 0xB8u; // mov rax, imm64
-    std::memcpy(stub + 2u, &addr, sizeof(addr));
+    std::memcpy(stub.data() + 2u, &addr, sizeof(addr));
     stub[10] = 0xFFu;
     stub[11] = 0xE0u; // jmp rax
-    std::memcpy(target, stub, kJumpStubBytes);
-    DWORD dummy = 0u;
-    ::VirtualProtect(target, kJumpStubBytes, oldProt, &dummy);
-    ::FlushInstructionCache(::GetCurrentProcess(), target, kJumpStubBytes);
-    return true;
-}
-
-void RestoreJumpStub(uint8_t* target, const uint8_t (&savedOrig)[kJumpStubBytes]) noexcept
-{
-    if (!target) {
-        return;
-    }
-    DWORD oldProt = 0u;
-    if (!::VirtualProtect(target, kJumpStubBytes, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return;
-    }
-    std::memcpy(target, savedOrig, kJumpStubBytes);
-    DWORD dummy = 0u;
-    ::VirtualProtect(target, kJumpStubBytes, oldProt, &dummy);
-    ::FlushInstructionCache(::GetCurrentProcess(), target, kJumpStubBytes);
+    return stub;
 }
 
 uint32_t __cdecl HookedGetDefaultUpscalerMode() noexcept
 {
-    if (g_ffx.pInitFlag && g_ffx.pCaps && g_ffx.fnProbeCaps) {
-        if (*g_ffx.pInitFlag == 0u && *g_ffx.pCaps == 0u) {
-            *g_ffx.pCaps = g_ffx.fnProbeCaps();
-        }
+    auto* base = g_ffx.moduleBase.load(std::memory_order_acquire);
+    const auto* initFlag = base + kRvaUpscalerInitFlag;
+    auto* caps = reinterpret_cast<uint32_t*>(base + kRvaUpscalerCaps);
+    if (*initFlag == 0u && *caps == 0u) {
+        *caps = reinterpret_cast<PfnProbeUpscalerCaps>(base + kRvaProbeUpscalerCaps)();
     }
     BoxPcXsFfxConfigViewV1 cfg{};
-    if (g_ffx.host && g_ffx.host->getConfig) {
-        g_ffx.host->getConfig(&cfg);
+    if (const auto* host = g_ffx.host.load(std::memory_order_acquire); host && host->getConfig) {
+        host->getConfig(&cfg);
     }
     if (cfg.mode == 2u) { // FsrControlMode::Off
         return 6u; // built-in engine upscaler
     }
-    const uint32_t caps = g_ffx.pCaps ? *g_ffx.pCaps : 0x40u;
-    return ((caps & 0x40u) != 0u) ? 7u : 6u;
+    return ((*caps & 0x40u) != 0u) ? 7u : 6u;
 }
 
 uint64_t __cdecl HookedAllocateRtPoolBackingPages() noexcept
 {
-    const bool isXss = (g_ffx.fnIsXboxSeriesS != nullptr) ? (g_ffx.fnIsXboxSeriesS() != 0u) : false;
+    const auto* base = g_ffx.moduleBase.load(std::memory_order_acquire);
+    const bool isXss = reinterpret_cast<PfnIsXboxSeriesS>(base + kRvaIsXboxSeriesS)() != 0u;
+    const auto* host = g_ffx.host.load(std::memory_order_acquire);
     BoxPcXsFfxConfigViewV1 cfg{};
-    if (g_ffx.host && g_ffx.host->getConfig) {
-        g_ffx.host->getConfig(&cfg);
+    if (host && host->getConfig) {
+        host->getConfig(&cfg);
     }
     uint32_t pageCount = isXss ? kRetailXssRtPoolPages : kRetailXsxRtPoolPages;
     if (cfg.hookGame != 0u && cfg.mode != 2u) {
@@ -307,12 +280,11 @@ uint64_t __cdecl HookedAllocateRtPoolBackingPages() noexcept
     if (pageCount > kMaxSafeRtPoolPages) {
         pageCount = kMaxSafeRtPoolPages;
     }
-    if (g_ffx.host && g_ffx.host->setActiveRtPoolPages) {
-        g_ffx.host->setActiveRtPoolPages(pageCount);
+    if (host && host->setActiveRtPoolPages) {
+        host->setActiveRtPoolPages(pageCount);
     }
-    if (g_ffx.fnAllocRtPoolBacking) {
-        g_ffx.fnAllocRtPoolBacking(static_cast<uint64_t>(pageCount) << 16u);
-    }
+    reinterpret_cast<PfnAllocRtPoolBacking>(base + kRvaAllocRtPoolBacking)(
+        static_cast<uint64_t>(pageCount) << 16u);
     return static_cast<uint64_t>(pageCount);
 }
 
@@ -325,12 +297,13 @@ void __cdecl HookedFsrGetRenderResolution(
 {
     uint32_t activePreset = 1u;
     BoxPcXsFfxConfigViewV1 cfg{};
-    if (g_ffx.host) {
-        if (g_ffx.host->lockBootQuality) {
-            activePreset = g_ffx.host->lockBootQuality();
+    const auto* host = g_ffx.host.load(std::memory_order_acquire);
+    if (host) {
+        if (host->lockBootQuality) {
+            activePreset = host->lockBootQuality();
         }
-        if (g_ffx.host->getConfig) {
-            g_ffx.host->getConfig(&cfg);
+        if (host->getConfig) {
+            host->getConfig(&cfg);
         }
     }
     const float ratio = QualityPresetToRatio(activePreset);
@@ -367,8 +340,8 @@ void __cdecl HookedFsrGetRenderResolution(
 
     const uint32_t rw = computeDim(displayW);
     const uint32_t rh = computeDim(displayH);
-    if (g_ffx.host && g_ffx.host->recordBootBounds) {
-        g_ffx.host->recordBootBounds(rw, rh, displayW, displayH);
+    if (host && host->recordBootBounds) {
+        host->recordBootBounds(rw, rh, displayW, displayH);
     }
     if (outW) {
         *outW = rw;
@@ -383,7 +356,7 @@ int __cdecl FfxTryInstall(const BoxPcXsFfxHostApiV1* host) noexcept
     if (!host || host->structSize < sizeof(BoxPcXsFfxHostApiV1)) {
         return 0;
     }
-    g_ffx.host = host;
+    g_ffx.host.store(host, std::memory_order_release);
     uint8_t* base = nullptr;
     const bool verified = IsVerifiedTitleHost(base);
 
@@ -394,22 +367,21 @@ int __cdecl FfxTryInstall(const BoxPcXsFfxHostApiV1* host) noexcept
     if (g_ffx.installed.load(std::memory_order_acquire)) {
         return 1;
     }
-    if (!verified || !base) {
+    const auto writeCode = BoxPcXsFindTitleCodeWriter();
+    if (!verified || !base || !writeCode) {
         return 0;
     }
 
     if (!g_ffx.rtPoolInstalled.load(std::memory_order_acquire)) {
-        const auto isXboxSeriesS = reinterpret_cast<PfnIsXboxSeriesS>(base + kRvaIsXboxSeriesS);
         uint8_t* site = base + kRvaAllocRtPoolBackingPages;
-        if ((cfg.hookGame != 0u || isXboxSeriesS() != 0u) &&
+        // Hosted initialization runs before title TLS and CRT startup.
+        const bool isXss = pc_compat::GetActiveConsoleProfile() == pc_compat::ConsoleProfile::XSS;
+        if ((cfg.hookGame != 0u || isXss) &&
             std::memcmp(site, kFingerprintAllocRtPoolBackingPages.data(),
                         kFingerprintAllocRtPoolBackingPages.size()) == 0) {
-            g_ffx.fnIsXboxSeriesS = isXboxSeriesS;
-            g_ffx.fnAllocRtPoolBacking =
-                reinterpret_cast<PfnAllocRtPoolBacking>(base + kRvaAllocRtPoolBacking);
-            if (WriteJumpStub(site, reinterpret_cast<const void*>(&HookedAllocateRtPoolBackingPages),
-                              g_ffx.origAllocRtPool)) {
-                g_ffx.siteAllocRtPool = site;
+            const auto stub = BuildJumpStub(reinterpret_cast<const void*>(&HookedAllocateRtPoolBackingPages));
+            const BoxPcXsTitleCodePatchV1 patch{site, kFingerprintAllocRtPoolBackingPages.data(), stub.data(), stub.size()};
+            if (writeCode(&patch, 1)) {
                 g_ffx.rtPoolInstalled.store(true, std::memory_order_release);
                 if (host->setRtPoolHookInstalled) {
                     host->setRtPoolHookInstalled(1);
@@ -421,37 +393,39 @@ int __cdecl FfxTryInstall(const BoxPcXsFfxHostApiV1* host) noexcept
     if (cfg.hookGame == 0u) {
         return 0;
     }
-    uint8_t* siteMode = base + kRvaGetDefaultUpscalerMode;
-    uint8_t* siteRes = base + kRvaFsrGetRenderResolution;
-    g_ffx.pInitFlag = base + kRvaUpscalerInitFlag;
-    g_ffx.pCaps = reinterpret_cast<uint32_t*>(base + kRvaUpscalerCaps);
-    g_ffx.fnProbeCaps = reinterpret_cast<PfnProbeUpscalerCaps>(base + kRvaProbeUpscalerCaps);
-    if (!WriteJumpStub(siteMode, reinterpret_cast<const void*>(&HookedGetDefaultUpscalerMode), g_ffx.origGetDefaultMode)) {
+    const auto modeStub = BuildJumpStub(reinterpret_cast<const void*>(&HookedGetDefaultUpscalerMode));
+    const auto resolutionStub = BuildJumpStub(reinterpret_cast<const void*>(&HookedFsrGetRenderResolution));
+    const BoxPcXsTitleCodePatchV1 selection[] = {
+        {base + kRvaGetDefaultUpscalerMode, kFingerprintGetDefaultUpscalerMode.data(), modeStub.data(), modeStub.size()},
+        {base + kRvaFsrGetRenderResolution, kFingerprintFsrGetRenderResolution.data(), resolutionStub.data(), resolutionStub.size()},
+    };
+    if (!writeCode(selection, _countof(selection))) {
         return 0;
     }
-    if (!WriteJumpStub(siteRes, reinterpret_cast<const void*>(&HookedFsrGetRenderResolution), g_ffx.origGetRenderRes)) {
-        RestoreJumpStub(siteMode, g_ffx.origGetDefaultMode);
-        return 0;
-    }
-    g_ffx.siteGetDefaultMode = siteMode;
-    g_ffx.siteGetRenderRes = siteRes;
     g_ffx.installed.store(true, std::memory_order_release);
     return 1;
 }
 
 void __cdecl FfxUninstall() noexcept
 {
-    if (g_ffx.rtPoolInstalled.exchange(false, std::memory_order_acq_rel)) {
-        RestoreJumpStub(g_ffx.siteAllocRtPool, g_ffx.origAllocRtPool);
-        g_ffx.siteAllocRtPool = nullptr;
+    auto* base = g_ffx.moduleBase.load(std::memory_order_acquire);
+    const auto writeCode = BoxPcXsFindTitleCodeWriter();
+    if (!base || !writeCode) return;
+    if (g_ffx.rtPoolInstalled.load(std::memory_order_acquire)) {
+        const auto stub = BuildJumpStub(reinterpret_cast<const void*>(&HookedAllocateRtPoolBackingPages));
+        const BoxPcXsTitleCodePatchV1 restore{base + kRvaAllocRtPoolBackingPages, stub.data(),
+                                            kFingerprintAllocRtPoolBackingPages.data(), stub.size()};
+        if (writeCode(&restore, 1)) g_ffx.rtPoolInstalled.store(false, std::memory_order_release);
     }
-    if (!g_ffx.installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
+    if (g_ffx.installed.load(std::memory_order_acquire)) {
+        const auto modeStub = BuildJumpStub(reinterpret_cast<const void*>(&HookedGetDefaultUpscalerMode));
+        const auto resolutionStub = BuildJumpStub(reinterpret_cast<const void*>(&HookedFsrGetRenderResolution));
+        const BoxPcXsTitleCodePatchV1 restore[] = {
+            {base + kRvaGetDefaultUpscalerMode, modeStub.data(), kFingerprintGetDefaultUpscalerMode.data(), modeStub.size()},
+            {base + kRvaFsrGetRenderResolution, resolutionStub.data(), kFingerprintFsrGetRenderResolution.data(), resolutionStub.size()},
+        };
+        if (writeCode(restore, _countof(restore))) g_ffx.installed.store(false, std::memory_order_release);
     }
-    RestoreJumpStub(g_ffx.siteGetRenderRes, g_ffx.origGetRenderRes);
-    RestoreJumpStub(g_ffx.siteGetDefaultMode, g_ffx.origGetDefaultMode);
-    g_ffx.siteGetRenderRes = nullptr;
-    g_ffx.siteGetDefaultMode = nullptr;
 }
 
 int __cdecl FfxIsSelectionHookInstalled() noexcept
@@ -527,11 +501,6 @@ const BoxPcXsFfxTitleHooksV1 g_ffxTitleHooksV1 = {
 const BoxPcXsFfxTitleHooksV1* GetTitleFfxHooksV1() noexcept
 {
     return &g_ffxTitleHooksV1;
-}
-
-void ShutdownTitleHooksOnDetach() noexcept
-{
-    FfxUninstall();
 }
 
 int __cdecl QueryTitleStreamingPageGlobals(

@@ -28,7 +28,7 @@ if ($VsInstallPath) { $hookArgs.VsInstallPath = $VsInstallPath }
 if ($LASTEXITCODE -ne 0) { throw "title_hooks build failed ($LASTEXITCODE)." }
 
 Write-Host '--- [2/3] Building boxpcxs-runner diag (launch_diag.exe) ---'
-$diagArgs = @{ BoxPcXsRoot = $compatRoot }
+$diagArgs = @{ Jobs = $Jobs; BoxPcXsRoot = $compatRoot }
 if ($Clean) { $diagArgs.Clean = $true }
 if ($VsInstallPath) { $diagArgs.VsInstallPath = $VsInstallPath }
 & (Join-Path $runnerRoot 'diag\build.ps1') @diagArgs

@@ -1,5 +1,5 @@
-# Promote a verified fresh-format runtime save to the normal runner directory.
-# No old-format import. Never remove the source until the destination verifies.
+# Promote a verified fresh-format runtime save to the active persistent root.
+# Preserve the source so the session remains usable if promotion fails.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Source,
@@ -7,10 +7,21 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$work = Join-Path $root 'runner/work'
-$build = Join-Path $root 'runner/build'
-$dest = Join-Path $work 'pc_compat_gamesave'
-$src = [IO.Path]::GetFullPath((Join-Path $root $Source))
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $root 'runner-manifest.json') | ConvertFrom-Json
+$build = [IO.Path]::GetFullPath($manifest.defaults.out_root, $root)
+if ($env:PC_COMPAT_GAMESAVE_DIR) {
+    $dest = [IO.Path]::GetFullPath($env:PC_COMPAT_GAMESAVE_DIR, $root)
+} else {
+    $packageId = if ($env:PC_COMPAT_PACKAGE_ID) { $env:PC_COMPAT_PACKAGE_ID } else { $manifest.mapped.package_id }
+    if ($packageId -notmatch '^[A-Za-z0-9_-]{1,32}$' -or
+        $packageId -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$') {
+        throw "Invalid local package ID: $packageId"
+    }
+    if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required for the default save root.' }
+    $dest = Join-Path $env:LOCALAPPDATA "BoxPCXS/$packageId/gamesave"
+}
+$destParent = Split-Path -Parent $dest
+$src = [IO.Path]::GetFullPath($Source, $root)
 if (-not $src.StartsWith($build + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
     (Split-Path $src -Leaf) -ne 'gamesave') { throw 'Source must be a runner/build session gamesave directory.' }
 if (Get-Process game_scarlett_master,boxpcxs-host -ErrorAction SilentlyContinue) { throw 'Stop the title before changing saves.' }
@@ -50,9 +61,10 @@ if ((Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath (Join-Path $dest
     throw 'Normal save root already contains new-format data; refusing to replace it.'
 }
 if ((Test-Path -LiteralPath $dest) -and -not $RemoveLegacy) { throw 'Use -RemoveLegacy to explicitly discard the old-format root.' }
-if (-not $PSCmdlet.ShouldProcess($dest, "Promote $($expected.Count) verified files from $src and remove old-format root")) { return }
-$stage = Join-Path $work ('.gamesave-stage-' + [guid]::NewGuid().ToString('N'))
-$old = Join-Path $work ('.gamesave-old-' + [guid]::NewGuid().ToString('N'))
+if (-not $PSCmdlet.ShouldProcess($dest, "Promote $($expected.Count) verified files from $src")) { return }
+New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+$stage = Join-Path $destParent ('.gamesave-stage-' + [guid]::NewGuid().ToString('N'))
+$old = Join-Path $destParent ('.gamesave-old-' + [guid]::NewGuid().ToString('N'))
 Copy-Item -LiteralPath $src -Destination $stage -Recurse
 Assert-Same $expected (Get-SaveHashes $stage)
 $hadOld = Test-Path -LiteralPath $dest
@@ -64,15 +76,5 @@ try {
     if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $dest)) { Move-Item -LiteralPath $old -Destination $dest }
     throw
 }
-if ($hadOld) { Remove-Item -LiteralPath $old -Recurse -Force }
-# Keep the successful session's source as evidence/backup. Only delete
-# empty isolated save trees belonging to prior Batch 3 attempts.
-foreach ($dir in Get-ChildItem -LiteralPath $build -Directory -Filter 'verify_b3_*') {
-    $candidate = Join-Path $dir.FullName 'gamesave'
-    if ($candidate -eq $src -or -not (Test-Path -LiteralPath $candidate -PathType Container)) { continue }
-    if (@(Get-ChildItem -LiteralPath $candidate -Recurse -File -Force | Where-Object { $_.Name -ne '__gs_lock' }).Count -eq 0) {
-        Remove-Item -LiteralPath $candidate -Recurse -Force
-        Write-Host "Removed empty test save: $candidate"
-    }
-}
+if ($hadOld) { Write-Host "Previous data retained at $old" }
 Write-Host "Active save verified: $dest ($($expected.Count) SHA256-matched files); previous session copy retained."

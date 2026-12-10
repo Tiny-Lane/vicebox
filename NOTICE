@@ -1,25 +1,4 @@
 vicebox
 Copyright 2026 Tiny-Lane contributors
 
-Except as explicitly noted below, this repository is licensed under the
-Apache License, Version 2.0 (see LICENSE).
-
-=======================================================================
-MULTI-LICENSE EXCEPTION (ISOLATED OFFLINE TOOL)
-=======================================================================
-
-1. tools/shader_cache_transcoder/
-   Licensed separately under the GNU General Public License v3.0 or later
-   (GPL-3.0-or-later; see tools/shader_cache_transcoder/LICENSE).
-
-   - Contains the standalone Rust crate crates/victory-shader/ (including
-     MIT-licensed GFX10 opcode definitions originally Copyright (c) 2018
-     Valve Corporation) and the offline CLI packer src/main.rs.
-   - This directory is strictly excluded from the Apache-2.0 license grant
-     at the repository root.
-   - None of the Apache-2.0 C++ or C# components in this repository (or in
-     boxpcxs) link against, embed, or derive from tools/shader_cache_transcoder/.
-     They interact solely via the documented neutral PCSHPK01 (*.pcshp)
-     binary cache format generated offline by the user.
-   - Any standalone or bundled redistribution of pc_compat_shader_transcoder
-     must comply with the full terms of GPL-3.0-or-later.
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).

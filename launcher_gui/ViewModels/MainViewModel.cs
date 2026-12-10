@@ -16,7 +16,7 @@ namespace PcCompatLauncher.ViewModels;
 public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 {
     private const int MaxLogLines = 2000;
-    // Matches stdout progress and summary lines emitted by boxpcxs-runner/pipeline/precompile_shaders/precompile_shaders.cpp.
+    // The native worker controller and standalone diagnostics share this stdout contract.
     private static readonly Regex ProgressRegex = new(
         @"^\[(?<done>\d+)/(?<total>\d+)\]\s+compiled=(?<compiled>\d+)\s+driver_warmed=(?<warmed>\d+)\s+cached=(?<cached>\d+)\s+failed=(?<failed>\d+)\s+elapsed=(?<elapsed>[0-9.]+)s",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -30,11 +30,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly Queue<string> _logLines = new();
 
-    private readonly LauncherSettings _settings;
+    private LauncherSettings _settings;
     private bool _isRunning;
     private bool _isPrecompiling;
+    private string _precompileStage = "Compute";
     private bool _launchAfterPrecompile;
-    private bool _syncingResolutionScale;
     private bool _hasPrecompileStatus;
     private bool _isPrecompileIndeterminate;
     private double _precompileProgressPercent;
@@ -107,7 +107,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         LaunchCommand = new RelayCommand(Launch, () => !IsRunning);
         PrecompileCommand = new RelayCommand(PrecompileShaders, () => !IsRunning);
         StopCommand = new RelayCommand(Stop, () => IsRunning);
-        SaveSettingsCommand = new RelayCommand(SaveSettings);
+        SaveSettingsCommand = new RelayCommand(SaveSettings, () => !IsRunning);
         OpenLogsFolderCommand = new RelayCommand(OpenLogsFolder);
         OpenIniCommand = new RelayCommand(OpenIni);
         BrowseShaderPackCommand = new RelayCommand(BrowseShaderPack, () => !IsRunning);
@@ -150,56 +150,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             {
                 _settings.UpscalerQuality = value;
                 OnPropertyChanged();
-                if (!_syncingResolutionScale)
-                {
-                    _syncingResolutionScale = true;
-                    try
-                    {
-                        double mapped = SettingsStore.ScaleForQualityPreset(value);
-                        if (Math.Abs(_settings.ResolutionScale - mapped) > 0.0001)
-                        {
-                            _settings.ResolutionScale = mapped;
-                            OnPropertyChanged(nameof(ResolutionScale));
-                            OnPropertyChanged(nameof(ResolutionScaleDisplay));
-                        }
-                    }
-                    finally
-                    {
-                        _syncingResolutionScale = false;
-                    }
-                }
-            }
-        }
-    }
-
-    public double ResolutionScale
-    {
-        get => _settings.ResolutionScale;
-        set
-        {
-            double rounded = Math.Clamp(Math.Round(value, 2), 0.33, 1.00);
-            if (Math.Abs(_settings.ResolutionScale - rounded) > 0.0001)
-            {
-                _settings.ResolutionScale = rounded;
-                OnPropertyChanged();
                 OnPropertyChanged(nameof(ResolutionScaleDisplay));
-                if (!_syncingResolutionScale)
-                {
-                    _syncingResolutionScale = true;
-                    try
-                    {
-                        string preset = SettingsStore.QualityPresetForScale(rounded);
-                        if (_settings.UpscalerQuality != preset)
-                        {
-                            _settings.UpscalerQuality = preset;
-                            OnPropertyChanged(nameof(UpscalerQuality));
-                        }
-                    }
-                    finally
-                    {
-                        _syncingResolutionScale = false;
-                    }
-                }
             }
         }
     }
@@ -208,27 +159,81 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         get
         {
-            int pct = (int)Math.Round(_settings.ResolutionScale * 100.0, MidpointRounding.AwayFromZero);
-            return $"{pct}% ({_settings.ResolutionScale:0.00}x)";
+            double scale = SettingsStore.ScaleForQualityPreset(_settings.UpscalerQuality);
+            return scale.ToString("0%", CultureInfo.CurrentCulture);
+        }
+    }
+
+    public bool OverrideFsrSharpness
+    {
+        get => _settings.FsrSharpness.HasValue;
+        set
+        {
+            if (value == OverrideFsrSharpness) return;
+            _settings.FsrSharpness = value ? 0.50 : null;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(FsrSharpness));
+            OnPropertyChanged(nameof(FsrSharpnessDisplay));
         }
     }
 
     public double FsrSharpness
     {
-        get => _settings.FsrSharpness;
+        get => _settings.FsrSharpness ?? 0.50;
         set
         {
+            if (!OverrideFsrSharpness) return;
             double rounded = Math.Clamp(Math.Round(value, 2), 0.0, 1.0);
-            if (Math.Abs(_settings.FsrSharpness - rounded) > 0.0001)
-            {
-                _settings.FsrSharpness = rounded;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(FsrSharpnessDisplay));
-            }
+            if (_settings.FsrSharpness == rounded) return;
+            _settings.FsrSharpness = rounded;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(FsrSharpnessDisplay));
         }
     }
 
-    public string FsrSharpnessDisplay => _settings.FsrSharpness.ToString("0.00", CultureInfo.InvariantCulture);
+    public string FsrSharpnessDisplay =>
+        _settings.FsrSharpness?.ToString("0.00", CultureInfo.InvariantCulture) ?? string.Empty;
+
+    public IReadOnlyList<OptionItem> MenuPrewarmOptions { get; } =
+    [
+        new("Auto", "Auto"),
+        new("On", "Enabled"),
+        new("Off", "Disabled"),
+        new("ColdOnly", "Cold cache only")
+    ];
+
+    public string MenuPrewarmMode
+    {
+        get => _settings.MenuPrewarmMode;
+        set
+        {
+            if (_settings.MenuPrewarmMode == value) return;
+            _settings.MenuPrewarmMode = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool NativeHost
+    {
+        get => _settings.NativeHost;
+        set
+        {
+            if (_settings.NativeHost == value) return;
+            _settings.NativeHost = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool EnableMouseLook
+    {
+        get => _settings.EnableMouseLook;
+        set
+        {
+            if (_settings.EnableMouseLook == value) return;
+            _settings.EnableMouseLook = value;
+            OnPropertyChanged();
+        }
+    }
 
     public bool OverlayEnabled
     {
@@ -415,6 +420,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 LaunchCommand.RaiseCanExecuteChanged();
                 PrecompileCommand.RaiseCanExecuteChanged();
                 StopCommand.RaiseCanExecuteChanged();
+                SaveSettingsCommand.RaiseCanExecuteChanged();
                 BrowseShaderPackCommand.RaiseCanExecuteChanged();
                 BrowsePsoCacheCommand.RaiseCanExecuteChanged();
             }
@@ -507,6 +513,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         try
         {
+            _paths.CheckRuntimeBeforeLaunch(_settings.NativeHost);
             _settingsStore.Save(_settings);
             ClearConsole();
             IsConsoleExpanded = true;
@@ -524,7 +531,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 StatusText = "Running";
                 IsRunning = true;
                 AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Starting game session...");
-                _launchService.Start(_settings);
+                _launchService.Start();
             }
         }
         catch (Exception ex)
@@ -566,6 +573,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void StartPrecompileInternal()
     {
+        _precompileStage = "Compute";
         _isPrecompiling = true;
         _hasPrecompileStatus = true;
         IsPrecompileIndeterminate = true;
@@ -722,6 +730,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void UpdatePrecompileProgress(string line)
     {
+        if (line == "Starting captured Graphics PSO prewarm...")
+        {
+            _precompileStage = "Graphics";
+            IsPrecompileIndeterminate = true;
+            PrecompileStatusText = "Preparing captured Graphics PSOs...";
+            return;
+        }
+        if (line == "Graphics prewarm skipped: no captured replay records")
+        {
+            IsPrecompileIndeterminate = false;
+            PrecompileProgressPercent = 100.0;
+            PrecompileStatusText = "Compute prewarm complete. No captured Graphics PSOs available.";
+            return;
+        }
         Match m = ProgressRegex.Match(line);
         if (m.Success &&
             int.TryParse(m.Groups["done"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int done) &&
@@ -732,7 +754,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             IsPrecompileIndeterminate = false;
             PrecompileProgressPercent = pct;
             PrecompileStatusText =
-                $"Precompiling {done}/{total} ({pct:0}%): compiled={m.Groups["compiled"].Value}, warmed={m.Groups["warmed"].Value}, cached={m.Groups["cached"].Value}, failed={m.Groups["failed"].Value}, {m.Groups["elapsed"].Value}s";
+                $"Precompiling {_precompileStage} {done}/{total} ({pct:0}%): compiled={m.Groups["compiled"].Value}, warmed={m.Groups["warmed"].Value}, cached={m.Groups["cached"].Value}, failed={m.Groups["failed"].Value}, {m.Groups["elapsed"].Value}s";
             StatusText = $"Precompiling ({pct:0}%)";
             return;
         }
@@ -743,7 +765,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             IsPrecompileIndeterminate = false;
             PrecompileProgressPercent = 100.0;
             PrecompileStatusText =
-                $"Precompile complete ({s.Groups["total"].Value} total): compiled={s.Groups["compiled"].Value}, warmed={s.Groups["warmed"].Value}, cached={s.Groups["cached"].Value}, failed={s.Groups["failed"].Value}, {s.Groups["elapsed"].Value}s";
+                $"{_precompileStage} precompile complete ({s.Groups["total"].Value} total): compiled={s.Groups["compiled"].Value}, warmed={s.Groups["warmed"].Value}, cached={s.Groups["cached"].Value}, failed={s.Groups["failed"].Value}, {s.Groups["elapsed"].Value}s";
         }
     }
 
@@ -764,7 +786,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     try
                     {
                         StatusText = "Running";
-                        _launchService.Start(_settings);
+                        _launchService.Start();
                         return;
                     }
                     catch (Exception ex)
@@ -797,6 +819,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 return;
             }
 
+            // F1 can save settings while the launcher is open. Reload before
+            // another launch so the model cannot overwrite those changes.
+            try
+            {
+                _settings = _settingsStore.LoadOrInitialize();
+                OnPropertyChanged(string.Empty);
+            }
+            catch (Exception ex)
+            {
+                AppendLogLine($"[error] Reloading settings: {ex.Message}");
+            }
             IsRunning = false;
             StatusText = wasStopped ? "Stopped" : $"Exited ({exitCode})";
             AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Session ended (exit code {exitCode}).");

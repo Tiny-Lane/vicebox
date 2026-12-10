@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.Text.Json;
 
 namespace PcCompatLauncher.Services;
 
@@ -17,8 +18,6 @@ public sealed class WorkspacePaths
     public string BoxPcXsRoot { get; }
     // Sibling generic boxpcxs-runner framework root (BOXPCXS_RUNNER_ROOT or ../boxpcxs-runner).
     public string BoxPcXsRunnerRoot { get; }
-    public string ProjectRoot { get; }
-    public string WorkspaceRoot { get; }
     public string IniPath { get; }
     public string RunnerManifestPath { get; }
     public string LaunchScriptPath { get; }
@@ -27,28 +26,78 @@ public sealed class WorkspacePaths
     public string RunnerBuildDir { get; }
     public string BinDir { get; }
     public string DefaultPsoCacheDir { get; }
+    private string DefaultShaderPack { get; }
+    private string FallbackShaderPackName { get; }
+    private string[] RequiredPlayableDlls { get; }
 
     private WorkspacePaths(string compatRoot)
     {
         CompatRoot = Path.GetFullPath(compatRoot);
-        ProjectRoot = Directory.GetParent(CompatRoot)?.FullName ?? CompatRoot;
-        WorkspaceRoot = Directory.GetParent(ProjectRoot)?.FullName ?? ProjectRoot;
-        BoxPcXsRoot = ResolveBoxPcXsRoot(CompatRoot, ProjectRoot);
-        BoxPcXsRunnerRoot = ResolveBoxPcXsRunnerRoot(CompatRoot, ProjectRoot);
-        IniPath = Path.Combine(CompatRoot, "config", "pc_compat_settings.ini");
+        string projectRoot = Directory.GetParent(CompatRoot)?.FullName ?? CompatRoot;
         RunnerManifestPath = Path.Combine(CompatRoot, "runner-manifest.json");
+        using JsonDocument manifest = JsonDocument.Parse(File.ReadAllText(RunnerManifestPath));
+        JsonElement root = manifest.RootElement;
+        if (root.GetProperty("schema_version").GetInt32() != 1)
+        {
+            throw new InvalidDataException($"Unsupported runner manifest schema in {RunnerManifestPath}.");
+        }
+        JsonElement mapped = root.GetProperty("mapped");
+        string? envConfig = Environment.GetEnvironmentVariable("PC_COMPAT_CONFIG_PATH");
+        string? envRuntimeRoot = Environment.GetEnvironmentVariable("PC_COMPAT_ROOT");
+        IniPath = !string.IsNullOrWhiteSpace(envConfig) ? Path.GetFullPath(envConfig)
+            : !string.IsNullOrWhiteSpace(envRuntimeRoot) ? Path.GetFullPath(Path.Combine(envRuntimeRoot, "config", "pc_compat_settings.ini"))
+            : ResolvePath(ManifestString(mapped, "config_ini", "config/pc_compat_settings.ini"));
+
+        string? envBoxRoot = Environment.GetEnvironmentVariable("BOXPCXS_ROOT");
+        string siblingRoot = Path.Combine(projectRoot, "boxpcxs");
+        BoxPcXsRoot = !string.IsNullOrWhiteSpace(envBoxRoot) && Directory.Exists(envBoxRoot)
+            ? Path.GetFullPath(envBoxRoot) : siblingRoot;
+        string manifestBin = root.TryGetProperty("runtime", out JsonElement runtime)
+            ? ResolvePath(ManifestString(runtime, "default_runtime_bin")) : string.Empty;
+        BinDir = Directory.Exists(manifestBin) ? manifestBin : Path.Combine(BoxPcXsRoot, "bin");
+        if (!Directory.Exists(BinDir)) BinDir = Path.Combine(siblingRoot, "bin");
+
+        BoxPcXsRunnerRoot = ResolveBoxPcXsRunnerRoot(projectRoot);
         LaunchScriptPath = Path.Combine(BoxPcXsRunnerRoot, "mapped", "launch_mapped.ps1");
         PrecompileScriptPath = Path.Combine(BoxPcXsRunnerRoot, "pipeline", "precompile_shaders", "Precompile-Shaders.ps1");
-        RunnerBuildDir = Path.Combine(CompatRoot, "runner", "build");
-        PlaySessionsDir = Path.Combine(RunnerBuildDir, "play_sessions");
-        BinDir = Path.Combine(BoxPcXsRoot, "bin");
-        DefaultPsoCacheDir = Path.Combine(CompatRoot, "cache", "translated_shaders_rtx4070");
+        RunnerBuildDir = ResolvePath(ManifestString(mapped, "report_dir", "build"));
+        PlaySessionsDir = ResolvePath(ManifestString(mapped, "play_sessions_dir", "build/play_sessions"));
+        DefaultPsoCacheDir = ResolvePath(ManifestString(mapped, "default_pso_cache_dir"));
+        DefaultShaderPack = ResolvePath(ManifestString(mapped, "default_shader_pack"));
+        FallbackShaderPackName = ManifestString(mapped, "fallback_shader_pack_name", Path.GetFileName(DefaultShaderPack));
+        RequiredPlayableDlls = mapped.TryGetProperty("required_playable_dlls", out JsonElement required)
+            ? required.EnumerateArray().Select(entry => entry.GetString() ?? throw new InvalidDataException("Empty required runtime DLL name.")).ToArray()
+            : [];
+    }
+
+    private static string ManifestString(JsonElement element, string key, string fallback = "") =>
+        element.TryGetProperty(key, out JsonElement value) ? value.GetString() ?? fallback : fallback;
+
+    public string ResolvePath(string path) =>
+        string.IsNullOrWhiteSpace(path) ? string.Empty : Path.GetFullPath(path.Trim(), CompatRoot);
+
+    public string ResolvePsoCacheDir(string? setting) =>
+        Environment.GetEnvironmentVariable("PC_COMPAT_D3D12_PSO_CACHE_DIR") is { Length: > 0 } envDir
+            ? Path.GetFullPath(envDir) : string.IsNullOrWhiteSpace(setting) ? DefaultPsoCacheDir : ResolvePath(setting);
+
+    public void CheckRuntimeBeforeLaunch(bool hostedTitle) =>
+        CheckRequiredRuntimeFiles(hostedTitle ? RequiredPlayableDlls.Append("boxpcxs-host.exe") : RequiredPlayableDlls);
+
+    // Prewarm always uses the deployed host, even when the game itself runs unhosted.
+    public void CheckRuntimeBeforePrecompile() =>
+        CheckRequiredRuntimeFiles(["boxpcxs-host.exe", "d3d12_xs.dll"]);
+
+    private void CheckRequiredRuntimeFiles(IEnumerable<string> required)
+    {
+        string[] missing = required.Select(name => Path.Combine(BinDir, name)).Where(path => !File.Exists(path)).ToArray();
+        if (missing.Length > 0)
+            throw new FileNotFoundException($"Missing required runtime files:{Environment.NewLine}{string.Join(Environment.NewLine, missing)}");
     }
 
     // Returns true when at least one valid PCPL v5 compiled pipeline library exists in the target cache dir.
     public bool HasCompiledPsoLibrary(string? psoCacheDir)
     {
-        string dir = string.IsNullOrWhiteSpace(psoCacheDir) ? DefaultPsoCacheDir : psoCacheDir.Trim();
+        string dir = ResolvePsoCacheDir(psoCacheDir);
         if (!Directory.Exists(dir))
         {
             return false;
@@ -124,67 +173,29 @@ public sealed class WorkspacePaths
             return new WorkspacePaths(found);
         }
 
-        return new WorkspacePaths(AppContext.BaseDirectory);
+        throw new FileNotFoundException("Unable to locate the ViceBox runner-manifest.json from the launcher or working directory.");
     }
 
-    // Matches boxpcxs ResolveDefaultPackPath() env overrides first, then vicebox cache/, then boxpcxs/bin.
-    public string AutoDetectShaderPack()
+    // Follow the mapped runner's candidate order for the standalone precompile action.
+    public string ResolveShaderPack(string? setting = null)
     {
         string? envPack = Environment.GetEnvironmentVariable("PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK");
         if (!string.IsNullOrWhiteSpace(envPack))
         {
-            string trimmedPack = envPack.Trim();
-            if (File.Exists(trimmedPack))
-            {
-                return Path.GetFullPath(trimmedPack);
-            }
+            if (File.Exists(envPack)) return Path.GetFullPath(envPack);
+            if (FallbackShaderPackName.Length > 0 && File.Exists(Path.Combine(envPack, FallbackShaderPackName)))
+                return Path.GetFullPath(Path.Combine(envPack, FallbackShaderPackName));
         }
-
-        string? envCacheDir = Environment.GetEnvironmentVariable("PC_COMPAT_D3D12_SHADER_CACHE_DIR");
-        if (!string.IsNullOrWhiteSpace(envCacheDir))
+        else if (Environment.GetEnvironmentVariable("PC_COMPAT_D3D12_SHADER_CACHE_DIR") is { Length: > 0 } cacheDir &&
+            FallbackShaderPackName.Length > 0 && File.Exists(Path.Combine(cacheDir, FallbackShaderPackName)))
         {
-            string envDirPack = Path.Combine(envCacheDir.Trim(), "shaders_rtx4070.pcshp");
-            if (File.Exists(envDirPack))
-            {
-                return Path.GetFullPath(envDirPack);
-            }
+            return Path.GetFullPath(Path.Combine(cacheDir, FallbackShaderPackName));
         }
-
-        string cacheDir = Path.Combine(CompatRoot, "cache");
-        string preferredCachePack = Path.Combine(DefaultPsoCacheDir, "shaders_rtx4070.pcshp");
-        if (File.Exists(preferredCachePack))
-        {
-            return preferredCachePack;
-        }
-
-        if (Directory.Exists(cacheDir))
-        {
-            try
-            {
-                string? discoveredCachePack = Directory
-                    .EnumerateFiles(cacheDir, "*.pcshp", SearchOption.AllDirectories)
-                    .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault(File.Exists);
-                if (!string.IsNullOrEmpty(discoveredCachePack))
-                {
-                    return discoveredCachePack;
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
-
-        string binFallbackPack = Path.Combine(BinDir, "shaders_rtx4070.pcshp");
-        if (File.Exists(binFallbackPack))
-        {
-            return binFallbackPack;
-        }
-
-        return string.Empty;
+        string selected = ResolvePath(setting ?? string.Empty);
+        if (File.Exists(selected)) return selected;
+        if (File.Exists(DefaultShaderPack)) return DefaultShaderPack;
+        string binFallbackPack = Path.Combine(BinDir, FallbackShaderPackName);
+        return File.Exists(binFallbackPack) ? binFallbackPack : string.Empty;
     }
 
     public string GetLogsFolderToOpen()
@@ -237,24 +248,7 @@ public sealed class WorkspacePaths
         return null;
     }
 
-    private static string ResolveBoxPcXsRoot(string viceBoxRoot, string projectRoot)
-    {
-        string? envRoot = Environment.GetEnvironmentVariable("BOXPCXS_ROOT");
-        if (!string.IsNullOrWhiteSpace(envRoot) && Directory.Exists(envRoot))
-        {
-            return Path.GetFullPath(envRoot);
-        }
-
-        string siblingBoxPcXs = Path.Combine(projectRoot, "boxpcxs");
-        if (Directory.Exists(siblingBoxPcXs))
-        {
-            return siblingBoxPcXs;
-        }
-
-        return viceBoxRoot;
-    }
-
-    private static string ResolveBoxPcXsRunnerRoot(string viceBoxRoot, string projectRoot)
+    private static string ResolveBoxPcXsRunnerRoot(string projectRoot)
     {
         string? envRoot = Environment.GetEnvironmentVariable("BOXPCXS_RUNNER_ROOT");
         if (!string.IsNullOrWhiteSpace(envRoot) && Directory.Exists(envRoot))
@@ -268,7 +262,7 @@ public sealed class WorkspacePaths
             return siblingRunner;
         }
 
-        return viceBoxRoot;
+        throw new DirectoryNotFoundException("BoxPCXS Runner not found. Set BOXPCXS_RUNNER_ROOT or place boxpcxs-runner beside ViceBox.");
     }
 
     private static bool IsCompatRoot(string path)

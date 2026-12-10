@@ -24,17 +24,21 @@ public sealed class IniDocument
         return new IniDocument(rawLines);
     }
 
-    // Reads the first matching key case-insensitively across sections.
-    public bool TryGetValue(string key, out string value, bool stripInlineComment = false)
+    // Match the runtime's last assignment and support files written before sections were used.
+    public bool TryGetValue(string section, string key, out string value, bool stripInlineComment = false, bool allowUnsectioned = true)
     {
+        string currentSection = string.Empty;
+        string? matching = null;
+        string? unsectioned = null;
         foreach (string rawLine in _lines)
         {
-            if (!TryParseKeyValue(rawLine, out string parsedKey, out string parsedValue))
+            if (IsSectionHeader(rawLine.Trim(), out string header))
             {
+                currentSection = header;
                 continue;
             }
-
-            if (!string.Equals(parsedKey, key, StringComparison.OrdinalIgnoreCase))
+            if (!TryParseKeyValue(rawLine, out string parsedKey, out string parsedValue) ||
+                !string.Equals(parsedKey, key, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -48,22 +52,20 @@ public sealed class IniDocument
                 }
             }
 
-            value = parsedValue;
-            return true;
+            if (string.Equals(currentSection, section, StringComparison.OrdinalIgnoreCase)) matching = parsedValue;
+            else if (allowUnsectioned && currentSection.Length == 0) unsectioned = parsedValue;
         }
-
-        value = string.Empty;
-        return false;
+        value = matching ?? unsectioned ?? string.Empty;
+        return matching is not null || unsectioned is not null;
     }
 
     // Updates an existing key in place (preserving comments/layout) or inserts it into the target section.
-    public void SetValue(string section, string key, string value, bool matchAcrossAllSections = false)
+    public void SetValue(string section, string key, string value)
     {
         string currentSection = string.Empty;
         int sectionHeaderIndex = -1;
         int sectionInsertIndex = -1;
         int existingIndexInSection = -1;
-        int existingIndexGlobal = -1;
 
         for (int i = 0; i < _lines.Count; i++)
         {
@@ -89,11 +91,6 @@ public sealed class IniDocument
             if (TryParseKeyValue(_lines[i], out string parsedKey, out _) &&
                 string.Equals(parsedKey, key, StringComparison.OrdinalIgnoreCase))
             {
-                if (existingIndexGlobal < 0)
-                {
-                    existingIndexGlobal = i;
-                }
-
                 if (string.Equals(currentSection, section, StringComparison.OrdinalIgnoreCase))
                 {
                     existingIndexInSection = i;
@@ -105,12 +102,6 @@ public sealed class IniDocument
         if (existingIndexInSection >= 0)
         {
             _lines[existingIndexInSection] = formattedLine;
-            return;
-        }
-
-        if (matchAcrossAllSections && existingIndexGlobal >= 0)
-        {
-            _lines[existingIndexGlobal] = formattedLine;
             return;
         }
 
@@ -129,9 +120,21 @@ public sealed class IniDocument
         _lines.Add(formattedLine);
     }
 
+    public void RemoveValue(string section, string key)
+    {
+        string currentSection = string.Empty;
+        _lines.RemoveAll(line =>
+        {
+            if (IsSectionHeader(line.Trim(), out string header)) currentSection = header;
+            return string.Equals(currentSection, section, StringComparison.OrdinalIgnoreCase) &&
+                TryParseKeyValue(line, out string parsedKey, out _) &&
+                string.Equals(parsedKey, key, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
     public void EnsureKeyDefault(string section, string key, string defaultValue)
     {
-        if (!TryGetValue(key, out _))
+        if (!TryGetValue(section, key, out _))
         {
             SetValue(section, key, defaultValue);
         }
@@ -149,8 +152,15 @@ public sealed class IniDocument
         string tmpPath = $"{path}.tmp.{Environment.ProcessId}.{Environment.TickCount64}";
         string content = string.Join("\r\n", _lines) + "\r\n";
         UTF8Encoding utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-        File.WriteAllText(tmpPath, content, utf8NoBom);
-        File.Move(tmpPath, path, overwrite: true);
+        try
+        {
+            File.WriteAllText(tmpPath, content, utf8NoBom);
+            File.Move(tmpPath, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(tmpPath);
+        }
     }
 
     private static bool IsSectionHeader(string trimmedLine, out string sectionName)

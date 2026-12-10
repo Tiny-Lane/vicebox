@@ -9,6 +9,17 @@
     "console_profile": "XSS",
     "out_root": "runner/build"
   },
+  "shaders": {
+    "raw_views_base": 500000,
+    "half_views": true,
+    "auto_link_mesh_suffix": true,
+    "inputs": [
+      "shaders.rpf",
+      "game_scarlett_master.exe",
+      "XboxBvhBuilder.dll",
+      "amd_fidelityfx_upscaler_xbox.dll"
+    ]
+  },
   "mapped": {
     "game_root": "../..",
     "layout_glob": "layout_*_xs.xml",
@@ -45,7 +56,13 @@
       "xapu.dll",
       "chad.dll",
       "XCRDAPI.dll",
-      "xg_xs.dll"
+      "xg_xs.dll",
+      "xgameruntime.dll",
+      "XAudio2_9.dll",
+      "XboxBvhBuilder.dll",
+      "amd_fidelityfx_loader_xbox.dll",
+      "amd_fidelityfx_upscaler_xbox.dll",
+      "amd_fidelityfx_dx12.dll"
     ],
     "default_env": {
       "PC_COMPAT_XCRDAPI_BCPACK_DECODE": "1",

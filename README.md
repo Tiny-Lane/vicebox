@@ -1,6 +1,6 @@
 # vicebox
 
-Title-specific runtime hooks, declarative runner configuration, WPF launcher GUI, and offline shader transcoder for **Americas** (`game_scarlett_master.exe` v1.0.2.1, Xbox Series X|S / Scarlett) built on top of [boxpcxs](https://github.com/Tiny-Lane/boxpcxs) and [boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner).
+Title-specific runtime hooks, declarative runner configuration, and WPF launcher GUI for **Americas** (`game_scarlett_master.exe` v1.0.2.1, Xbox Series X|S / Scarlett) built on top of [boxpcxs](https://github.com/Tiny-Lane/boxpcxs) and [boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner).
 
 The original title directory (`game_scarlett_master.exe` v1.0.2.1, `layout_*_xs.xml`, `*.rpf`, `*.ttpf`) is treated as strictly read-only: launching delegates to `boxpcxs-runner/mapped/launch_mapped.ps1` via `runner-manifest.json`, staging symlinks onto `G:` and applying PE/SHA-256 fingerprint-verified in-memory patches without modifying files on disk. This repository contains no game assets or copyrighted binaries.
 
@@ -14,7 +14,7 @@ The original title directory (`game_scarlett_master.exe` v1.0.2.1, `layout_*_xs.
 | `launcher_gui/` | WPF (.NET 9) launcher and settings editor (`PcCompatLauncher.exe`), invoking `boxpcxs-runner` with `runner-manifest.json` |
 | `tools/Resolve-BoxPcXsRoot.ps1` | Resolves generic compatibility layer root (`$env:BOXPCXS_ROOT` -> `..\boxpcxs`) |
 | `tools/Resolve-BoxPcXsRunnerRoot.ps1` | Resolves generic runner framework root (`$env:BOXPCXS_RUNNER_ROOT` -> `..\boxpcxs-runner`) |
-| `tools/shader_cache_transcoder/` | Standalone offline Rust shader transcoder emitting neutral `PCSHPK01` (`*.pcshp`) caches (GPL-3.0 isolated, never linked by C++ runtime) |
+| `tools/diag/trace_roomshell_14.py` | Reads the verified title's live camera candidates and checks opening geometry fingerprints |
 | `docs/` | Title-specific documentation ([docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md)) |
 
 ## Expected Workspace Layout
@@ -43,15 +43,23 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 ## Launch, Playtest & Prewarm (via `boxpcxs-runner`)
 
-`../boxpcxs-runner` uses `./runner-manifest.json` for launch, playtest, telemetry, and PSO prewarming. Generate the shader pack before launching or prewarming against a clean cache. The manifest uses `cache/translated_shaders_rtx4070/` for both the pack and the generated PSO cache. See the [shader transcoder guide](tools/shader_cache_transcoder/README.md).
+`../boxpcxs-runner` uses `./runner-manifest.json` for launch, playtest, telemetry, and PSO prewarming. Generate the shader pack before launching or prewarming against a clean cache. The manifest uses `cache/translated_shaders_rtx4070/` for the pack and generated PSO cache. The BoxPCXS transcoder resolves `shaders.inputs` under `mapped.game_root`, writes `mapped.default_shader_pack`, and applies the manifest's raw-view, half-view and mesh-linking defaults. [Shader transcoder guide](https://github.com/Tiny-Lane/boxpcxs/tree/main/tools/shader_cache_transcoder)
+
+```powershell
+pwsh -NoProfile -File ..\boxpcxs\tools\shader_cache_transcoder\build_and_translate.ps1 -Manifest .\runner-manifest.json
+```
 
 Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
 BCPack results. Keep `data.bin` and `index.bin` together when relocating an
 existing cache. The launcher accepts an absolute path override via
 `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`.
 
+The WPF launcher and `-Action play` use the manifest's `mapped.config_ini`, package work directory and required runtime files. Playable launches read diagnostics, timeout, input and D3D12 launch options from `[Launcher]`. FSR settings use `[Upscaler]`, including `fsrSharpness=default` for the title's sharpness. Menu PSO warmup uses `[ShaderPrewarm] menuPrewarmMode`.
+
+Launcher **Stop** asks the diagnostic runner to close the title. Runner waits for the title to exit, restores staged original DLLs, and unmaps the drive. After an interrupted session, run `pwsh -NoProfile -File ..\boxpcxs-runner\mapped\launch_mapped.ps1 -Manifest .\runner-manifest.json -CleanupOnly` to clean that manifest's stale staging files and matching mapping.
+
 ```powershell
-# One-click playable launch (NoDebugger + NoDebugLayer + NoTrace + KB/Mouse pass-through)
+# Playable launch using shared launcher settings
 pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action play
 
 # Direct diagnostic / hosted launch
@@ -70,14 +78,17 @@ pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json
 
 To configure Gaming Services local-provider override for standalone tests, run `..\boxpcxs\tools\Setup-LocalGamingServices.ps1`.
 
+### Opening Scene Diagnostics
+
+Run `python .\tools\diag\trace_roomshell_14.py cameras --run <active-verify-dir>` during a hosted playtest to record camera candidates in `opening-cameras.jsonl`. The `live-scan` command also searches the title process for the verified geometry fingerprints and records matching addresses.
+
 ## Licensing
 
-Root C++, C#, and PowerShell components in this repository are licensed under [Apache-2.0](LICENSE). `tools/shader_cache_transcoder/` is an isolated offline CLI tool licensed separately under [GPL-3.0-or-later](tools/shader_cache_transcoder/LICENSE); see [NOTICE](NOTICE) for full multi-license boundaries.
+ViceBox uses [Apache-2.0](LICENSE).
 
 ## Further Documentation
 
 - [docs/TITLE_HOOKS.md](docs/TITLE_HOOKS.md) -- Americas v1.0.2.1 hook inventory and ABI contract
-- [tools/shader_cache_transcoder/README.md](tools/shader_cache_transcoder/README.md) -- offline `PCSHPK01` shader pack format and build
 
 ## Companion Repositories
 

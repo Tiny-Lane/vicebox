@@ -21,7 +21,6 @@ void __cdecl InstallTitleXMemProbes(
 void __cdecl InstallTitleFpsUnlockHook(
     HMODULE mainExe,
     const BoxPcXsXMemHostApiV1* host) noexcept;
-void ShutdownTitleFpsUnlockHook() noexcept;
 
 const BoxPcXsFfxTitleHooksV1* GetTitleFfxHooksV1() noexcept;
 int __cdecl QueryTitleStreamingPageGlobals(
@@ -29,6 +28,5 @@ int __cdecl QueryTitleStreamingPageGlobals(
     const uint64_t** gpuBase, const uint64_t** regionBytes) noexcept;
 HRESULT __cdecl ReserveTitleDisplayMemory(SIZE_T bytes, void** memory) noexcept;
 
-void ShutdownTitleHooksOnDetach() noexcept;
 
 } // namespace vicebox_hooks

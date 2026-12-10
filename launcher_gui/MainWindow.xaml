@@ -94,42 +94,29 @@
                                   Margin="0,0,0,14"/>
 
                         <TextBlock Grid.Row="3" Grid.Column="0" Text="Resolution Scale" VerticalAlignment="Center" Margin="0,0,12,14"/>
-                        <Grid Grid.Row="3" Grid.Column="1" Width="340" HorizontalAlignment="Left" Margin="0,0,0,14">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="96"/>
-                            </Grid.ColumnDefinitions>
-                            <Slider Grid.Column="0"
-                                    Minimum="0.33"
-                                    Maximum="1.00"
-                                    TickFrequency="0.01"
-                                    SmallChange="0.01"
-                                    LargeChange="0.05"
-                                    IsSnapToTickEnabled="True"
-                                    Value="{Binding ResolutionScale}"
-                                    VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1"
-                                       Text="{Binding ResolutionScaleDisplay}"
-                                       HorizontalAlignment="Right"
-                                       VerticalAlignment="Center"/>
-                        </Grid>
+                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding ResolutionScaleDisplay}"
+                                   VerticalAlignment="Center" Margin="0,0,0,14"/>
 
                         <TextBlock Grid.Row="4" Grid.Column="0" Text="FSR Sharpness" VerticalAlignment="Center" Margin="0,0,12,14"/>
-                        <Grid Grid.Row="4" Grid.Column="1" Width="320" HorizontalAlignment="Left" Margin="0,0,0,14">
+                        <Grid Grid.Row="4" Grid.Column="1" Width="360" HorizontalAlignment="Left" Margin="0,0,0,14">
                             <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="48"/>
                             </Grid.ColumnDefinitions>
-                            <Slider Grid.Column="0"
+                            <CheckBox Grid.Column="0" IsChecked="{Binding OverrideFsrSharpness}"
+                                      Content="Override" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <Slider Grid.Column="1"
                                     Minimum="0"
                                     Maximum="1"
                                     TickFrequency="0.05"
                                     SmallChange="0.05"
                                     LargeChange="0.10"
                                     IsSnapToTickEnabled="True"
+                                    IsEnabled="{Binding OverrideFsrSharpness}"
                                     Value="{Binding FsrSharpness}"
                                     VerticalAlignment="Center"/>
-                            <TextBlock Grid.Column="1"
+                            <TextBlock Grid.Column="2"
                                        Text="{Binding FsrSharpnessDisplay}"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"/>
@@ -161,6 +148,7 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
@@ -219,6 +207,11 @@
                                   Content="Async on cold miss"
                                   VerticalAlignment="Center"
                                   Margin="0,0,0,6"/>
+
+                        <TextBlock Grid.Row="6" Grid.Column="0" Text="Menu PSO Prewarm" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                        <ComboBox Grid.Row="6" Grid.Column="1" ItemsSource="{Binding MenuPrewarmOptions}"
+                                  DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding MenuPrewarmMode}"
+                                  Width="260" HorizontalAlignment="Left" Margin="0,0,0,6"/>
                     </Grid>
                 </ScrollViewer>
             </TabItem>
@@ -232,6 +225,8 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
@@ -274,6 +269,10 @@
                         <TextBox Grid.Row="4" Grid.Column="1"
                                  Text="{Binding GameInputScript, UpdateSourceTrigger=PropertyChanged}"
                                  Margin="0,0,0,6"/>
+                        <TextBlock Grid.Row="5" Grid.Column="0" Text="Native Host" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                        <CheckBox Grid.Row="5" Grid.Column="1" IsChecked="{Binding NativeHost}" Content="Enabled" Margin="0,0,0,6"/>
+                        <TextBlock Grid.Row="6" Grid.Column="0" Text="Mouse Look" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                        <CheckBox Grid.Row="6" Grid.Column="1" IsChecked="{Binding EnableMouseLook}" Content="Always on" Margin="0,0,0,6"/>
                     </Grid>
                 </ScrollViewer>
             </TabItem>

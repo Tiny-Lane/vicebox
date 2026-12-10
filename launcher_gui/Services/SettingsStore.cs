@@ -27,11 +27,9 @@ public sealed class SettingsStore
             ConsoleProfile = "Auto",
             UpscalerMode = "Auto",
             UpscalerQuality = "Quality",
-            ResolutionScale = 0.67,
-            FsrSharpness = 0.50,
             OverlayEnabled = true,
             VSyncEnabled = false,
-            TranslatedShaderPack = _paths.AutoDetectShaderPack(),
+            TranslatedShaderPack = _paths.ResolveShaderPack(),
             PsoCacheDir = _paths.DefaultPsoCacheDir,
             ShaderPrewarm = true,
             GpuUploadHeap = true,
@@ -57,104 +55,118 @@ public sealed class SettingsStore
 
         IniDocument doc = IniDocument.Load(_paths.IniPath);
 
-        if (doc.TryGetValue("consoleProfile", out string profile, stripInlineComment: true))
+        if (doc.TryGetValue("Console", "consoleProfile", out string profile, stripInlineComment: true))
         {
             settings.ConsoleProfile = NormalizeConsoleProfile(profile, settings.ConsoleProfile);
         }
 
-        if (doc.TryGetValue("upscalerMode", out string mode, stripInlineComment: true))
+        if (doc.TryGetValue("Upscaler", "upscalerMode", out string mode, stripInlineComment: true))
         {
             settings.UpscalerMode = NormalizeUpscalerMode(mode);
         }
 
-        if (doc.TryGetValue("upscalerQuality", out string quality, stripInlineComment: true))
+        if (doc.TryGetValue("Upscaler", "upscalerQuality", out string quality, stripInlineComment: true))
         {
             settings.UpscalerQuality = NormalizeUpscalerQuality(quality, settings.UpscalerQuality);
-            settings.ResolutionScale = ScaleForQualityPreset(settings.UpscalerQuality);
         }
 
-        if (doc.TryGetValue("resolutionScale", out string scaleText, stripInlineComment: true) &&
-            double.TryParse(scaleText, NumberStyles.Float, CultureInfo.InvariantCulture, out double scale))
+        // Existing launcher INIs stored this key in Launcher. A canonical value of
+        // "default" has precedence over that legacy override too.
+        if ((doc.TryGetValue("Upscaler", "fsrSharpness", out string sharpnessText, stripInlineComment: true, allowUnsectioned: false) ||
+             doc.TryGetValue("Launcher", "fsrSharpness", out sharpnessText, stripInlineComment: true)) &&
+            double.TryParse(sharpnessText, NumberStyles.Float, CultureInfo.InvariantCulture, out double sharpness) &&
+            double.IsFinite(sharpness) && sharpness >= 0)
         {
-            settings.ResolutionScale = Math.Clamp(Math.Round(scale, 2), 0.33, 1.00);
+            settings.FsrSharpness = Math.Clamp(sharpness, 0.0, 1.0);
         }
 
-        if (doc.TryGetValue("fsrSharpness", out string sharpnessText, stripInlineComment: true) &&
-            double.TryParse(sharpnessText, NumberStyles.Float, CultureInfo.InvariantCulture, out double sharpness))
+        if (doc.TryGetValue("ShaderPrewarm", "menuPrewarmMode", out string menuPrewarm, stripInlineComment: true))
         {
-            settings.FsrSharpness = Math.Clamp(Math.Round(sharpness, 2), 0.0, 1.0);
+            settings.MenuPrewarmMode = NormalizeMenuPrewarmMode(menuPrewarm);
         }
 
-        if (doc.TryGetValue("overlayEnabled", out string overlayText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Overlay", "overlayEnabled", out string overlayText, stripInlineComment: true) &&
             TryParseBool(overlayText, out bool overlayEnabled))
         {
             settings.OverlayEnabled = overlayEnabled;
         }
 
-        if (doc.TryGetValue("vsync", out string vsyncText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "vsync", out string vsyncText, stripInlineComment: true) &&
             TryParseBool(vsyncText, out bool vsync))
         {
             settings.VSyncEnabled = vsync;
         }
 
-        if (doc.TryGetValue("translatedShaderPack", out string shaderPack))
+        if (doc.TryGetValue("Launcher", "translatedShaderPack", out string shaderPack))
         {
             settings.TranslatedShaderPack = shaderPack;
         }
 
-        if (doc.TryGetValue("psoCacheDir", out string psoCacheDir) &&
+        if (doc.TryGetValue("Launcher", "psoCacheDir", out string psoCacheDir) &&
             !string.IsNullOrWhiteSpace(psoCacheDir))
         {
             settings.PsoCacheDir = psoCacheDir;
         }
 
-        if (doc.TryGetValue("shaderPrewarm", out string prewarmText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "shaderPrewarm", out string prewarmText, stripInlineComment: true) &&
             TryParseBool(prewarmText, out bool prewarm))
         {
             settings.ShaderPrewarm = prewarm;
         }
 
-        if (doc.TryGetValue("gpuUploadHeap", out string gpuUploadText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "gpuUploadHeap", out string gpuUploadText, stripInlineComment: true) &&
             TryParseBool(gpuUploadText, out bool gpuUpload))
         {
             settings.GpuUploadHeap = gpuUpload;
         }
 
-        if (doc.TryGetValue("inPlaceHeap", out string inPlaceText, stripInlineComment: true))
+        if (doc.TryGetValue("Launcher", "inPlaceHeap", out string inPlaceText, stripInlineComment: true))
         {
             settings.InPlaceHeap = NormalizeInPlaceHeap(inPlaceText, settings.InPlaceHeap);
         }
 
-        if (doc.TryGetValue("lazyTranslatedPso", out string lazyPsoText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "lazyTranslatedPso", out string lazyPsoText, stripInlineComment: true) &&
             TryParseBool(lazyPsoText, out bool lazyPso))
         {
             settings.LazyTranslatedPso = lazyPso;
         }
 
-        if (doc.TryGetValue("noDebugger", out string noDbgText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "noDebugger", out string noDbgText, stripInlineComment: true) &&
             TryParseBool(noDbgText, out bool noDbg))
         {
             settings.NoDebugger = noDbg;
         }
 
-        if (doc.TryGetValue("debugLayer", out string dbgLayerText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "debugLayer", out string dbgLayerText, stripInlineComment: true) &&
             TryParseBool(dbgLayerText, out bool dbgLayer))
         {
             settings.DebugLayer = dbgLayer;
         }
 
-        if (doc.TryGetValue("traceLog", out string traceText, stripInlineComment: true) &&
+        if (doc.TryGetValue("Launcher", "traceLog", out string traceText, stripInlineComment: true) &&
             TryParseBool(traceText, out bool trace))
         {
             settings.TraceLog = trace;
         }
 
-        if (doc.TryGetValue("runTimeout", out string timeoutText, stripInlineComment: true))
+        if (doc.TryGetValue("Launcher", "nativeHost", out string nativeHostText, stripInlineComment: true) &&
+            TryParseBool(nativeHostText, out bool nativeHost))
+        {
+            settings.NativeHost = nativeHost;
+        }
+
+        if (doc.TryGetValue("Launcher", "enableMouseLook", out string mouseLookText, stripInlineComment: true) &&
+            TryParseBool(mouseLookText, out bool mouseLook))
+        {
+            settings.EnableMouseLook = mouseLook;
+        }
+
+        if (doc.TryGetValue("Launcher", "runTimeout", out string timeoutText, stripInlineComment: true))
         {
             settings.RunTimeout = NormalizeRunTimeout(timeoutText, settings.RunTimeout);
         }
 
-        if (doc.TryGetValue("gameInputScript", out string inputScript))
+        if (doc.TryGetValue("Launcher", "gameInputScript", out string inputScript))
         {
             settings.GameInputScript = inputScript;
         }
@@ -168,10 +180,10 @@ public sealed class SettingsStore
         IniDocument doc = isNewFile ? new IniDocument(["# pc_compat runtime settings"]) : IniDocument.Load(_paths.IniPath);
 
         // Runtime sections shared with boxpcxs (common/pc_compat_config.h).
-        doc.SetValue("Console", "consoleProfile", NormalizeConsoleProfile(settings.ConsoleProfile), matchAcrossAllSections: true);
-        doc.SetValue("Upscaler", "upscalerMode", NormalizeUpscalerMode(settings.UpscalerMode), matchAcrossAllSections: true);
-        doc.SetValue("Upscaler", "upscalerQuality", NormalizeUpscalerQuality(settings.UpscalerQuality), matchAcrossAllSections: true);
-        doc.SetValue("Overlay", "overlayEnabled", settings.OverlayEnabled ? "1" : "0", matchAcrossAllSections: true);
+        doc.SetValue("Console", "consoleProfile", NormalizeConsoleProfile(settings.ConsoleProfile));
+        doc.SetValue("Upscaler", "upscalerMode", NormalizeUpscalerMode(settings.UpscalerMode));
+        doc.SetValue("Upscaler", "upscalerQuality", NormalizeUpscalerQuality(settings.UpscalerQuality));
+        doc.SetValue("Overlay", "overlayEnabled", settings.OverlayEnabled ? "1" : "0");
 
         if (isNewFile)
         {
@@ -185,11 +197,13 @@ public sealed class SettingsStore
             doc.EnsureKeyDefault("Overlay", "overlayShowConsoleProfile", "1");
         }
 
+        doc.SetValue("Upscaler", "fsrSharpness", settings.FsrSharpness is double sharpness
+            ? Math.Clamp(sharpness, 0, 1).ToString("0.###", CultureInfo.InvariantCulture) : "default");
+        doc.SetValue("ShaderPrewarm", "menuPrewarmMode", NormalizeMenuPrewarmMode(settings.MenuPrewarmMode));
+        doc.RemoveValue("Launcher", "fsrSharpness");
+        doc.RemoveValue("Launcher", "resolutionScale");
+
         // Launcher-owned settings persisted alongside runtime config.
-        double clampedScale = Math.Clamp(Math.Round(settings.ResolutionScale, 2), 0.33, 1.00);
-        double clampedSharpness = Math.Clamp(Math.Round(settings.FsrSharpness, 2), 0.0, 1.0);
-        doc.SetValue("Launcher", "resolutionScale", clampedScale.ToString("0.00", CultureInfo.InvariantCulture));
-        doc.SetValue("Launcher", "fsrSharpness", clampedSharpness.ToString("0.00", CultureInfo.InvariantCulture));
         doc.SetValue("Launcher", "vsync", settings.VSyncEnabled ? "1" : "0");
         doc.SetValue("Launcher", "translatedShaderPack", settings.TranslatedShaderPack.Trim());
         doc.SetValue("Launcher", "psoCacheDir", settings.PsoCacheDir.Trim());
@@ -200,6 +214,8 @@ public sealed class SettingsStore
         doc.SetValue("Launcher", "noDebugger", settings.NoDebugger ? "1" : "0");
         doc.SetValue("Launcher", "debugLayer", settings.DebugLayer ? "1" : "0");
         doc.SetValue("Launcher", "traceLog", settings.TraceLog ? "1" : "0");
+        doc.SetValue("Launcher", "nativeHost", settings.NativeHost ? "1" : "0");
+        doc.SetValue("Launcher", "enableMouseLook", settings.EnableMouseLook ? "1" : "0");
         doc.SetValue("Launcher", "runTimeout", NormalizeRunTimeout(settings.RunTimeout));
         doc.SetValue("Launcher", "gameInputScript", settings.GameInputScript.Trim());
 
@@ -207,7 +223,12 @@ public sealed class SettingsStore
     }
 
     public static string NormalizeConsoleProfile(string? input, string fallback = "Auto") =>
-        NormalizeOption(input, ValidProfiles, fallback);
+        input?.Trim().ToLowerInvariant() switch
+        {
+            "anaconda" or "xboxseriesx" or "xboxscarlettanaconda" or "7" => "XSX",
+            "lockhart" or "xboxseriess" or "xboxscarlettlockhart" or "6" => "XSS",
+            _ => NormalizeOption(input, ValidProfiles, fallback)
+        };
 
     public static string NormalizeUpscalerMode(string? input, string fallback = "Off") =>
         NormalizeOption(input, ValidUpscalerModes, fallback);
@@ -245,22 +266,22 @@ public sealed class SettingsStore
         return quality switch
         {
             "Native" => 1.00,
-            "Quality" => 0.67,
-            "Balanced" => 0.59,
+            "Quality" => 1.0 / 1.5,
+            "Balanced" => 1.0 / 1.7,
             "Performance" => 0.50,
-            "UltraPerformance" => 0.33,
-            _ => 0.67
+            "UltraPerformance" => 1.0 / 3.0,
+            _ => 1.0 / 1.5
         };
     }
 
-    public static string QualityPresetForScale(double scale)
-    {
-        if (scale >= 0.85) return "Native";
-        if (scale >= 0.63) return "Quality";
-        if (scale >= 0.54) return "Balanced";
-        if (scale >= 0.40) return "Performance";
-        return "UltraPerformance";
-    }
+    private static string NormalizeMenuPrewarmMode(string input) =>
+        input.Trim().ToLowerInvariant() switch
+        {
+            "1" or "on" or "true" or "yes" => "On",
+            "0" or "off" or "false" or "no" => "Off",
+            "coldonly" or "cold_only" or "cold" => "ColdOnly",
+            _ => "Auto"
+        };
 
     private static bool TryParseBool(string text, out bool result)
     {

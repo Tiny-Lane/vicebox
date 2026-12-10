@@ -1,4 +1,6 @@
 #include "vicebox_hooks.h"
+#include "common/page_audit_ring.h"
+#include "common/srw_lock.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -12,12 +14,13 @@ namespace {
 
 // Opt-in diagnostic probe on Americas v1.0.2.1 buddy_free (RVA 0x221B7D0) and
 // ref/unref helpers (0x931E0 / 0xE8890), gated on PC_COMPAT_XMEM_AUDIT_BUDDY_FREE=1.
-constexpr uint32_t kXMemOpBuddyFree = 9u;
+static_assert(pc_compat::kXMemOpBuddyFree == 8u); // Persisted audit ABI.
 
 const BoxPcXsXMemHostApiV1* g_xmemHost = nullptr;
 uintptr_t g_buddyFreeExeBase = 0;
 uintptr_t g_buddyFreeExeEnd = 0;
-void*     g_buddyFreeTrampoline = nullptr;
+SRWLOCK g_probeInstallLock = SRWLOCK_INIT;
+bool g_probeInstalled = false;
 
 struct BuddyRefEvent {
     uint64_t seq;
@@ -187,7 +190,7 @@ extern "C" __declspec(noinline) void WINAPI OnBuddyFreeProbe(uint32_t vaIdx, con
     const uint64_t packedRvas = static_cast<uint64_t>(rva0) | (static_cast<uint64_t>(rva1) << 32u);
     const uint32_t aux1 = order | (cpuBit << 8u) | (gpuBit << 9u);
     if (g_xmemHost && g_xmemHost->recordAuditEvent) {
-        g_xmemHost->recordAuditEvent(kXMemOpBuddyFree, va, pfnSlot, packedRvas, aux1, rva2);
+        g_xmemHost->recordAuditEvent(pc_compat::kXMemOpBuddyFree, va, pfnSlot, packedRvas, aux1, rva2);
     }
 
     const bool isFlushCall = (rva0 == 0x221BAC6u);
@@ -226,7 +229,9 @@ void __cdecl InstallTitleXMemProbes(
     if (::GetEnvironmentVariableW(L"PC_COMPAT_XMEM_AUDIT_BUDDY_FREE", envBuf, 8u) != 1u || envBuf[0] != L'1') {
         return;
     }
-    g_xmemHost = host;
+    const pc_compat::SrwExclusiveGuard lock(g_probeInstallLock);
+    const auto writeCode = BoxPcXsFindTitleCodeWriter();
+    if (g_probeInstalled || !writeCode) return;
 
     const auto base = reinterpret_cast<uintptr_t>(mainExe);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
@@ -249,14 +254,10 @@ void __cdecl InstallTitleXMemProbes(
     if (std::memcmp(target, kExpectedPrologue, sizeof(kExpectedPrologue)) != 0) {
         return;
     }
-    void* mem = ::VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    void* mem = ::VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!mem) {
         return;
     }
-    g_buddyFreeExeBase = base;
-    g_buddyFreeExeEnd = base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
-    g_buddyFreeTrampoline = mem;
-
     auto* p = static_cast<uint8_t*>(mem);
     std::memcpy(p, kExpectedPrologue, sizeof(kExpectedPrologue));
     p += sizeof(kExpectedPrologue);
@@ -281,17 +282,18 @@ void __cdecl InstallTitleXMemProbes(
     p += sizeof(callAndRestore);
     const uint64_t resumeAddr = static_cast<uint64_t>(base + 0x221B7E0u);
     std::memcpy(p, &resumeAddr, sizeof(resumeAddr));
-    ::FlushInstructionCache(::GetCurrentProcess(), mem, 128u);
-
     g_buddyRefRing = static_cast<BuddyRefEvent*>(
         ::VirtualAlloc(nullptr, kBuddyRefRingCapacity * sizeof(BuddyRefEvent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 
-    auto installLeafHook = [&](uint32_t rva, const uint8_t* expected, size_t patchLen,
-                               uint8_t* trampStart, void* callbackFn,
-                               uint8_t loadRegOpcode, const uint8_t* tailInstr, size_t tailLen) -> bool {
+    BoxPcXsTitleCodePatchV1 patches[3]{};
+    uint8_t replacement[3][20]{};
+    size_t patchCount = 0;
+    const auto buildLeafPatch = [&](uint32_t rva, const uint8_t* expected, size_t patchLen,
+                                    uint8_t* trampStart, void* callbackFn,
+                                    uint8_t loadRegOpcode, const uint8_t* tailInstr, size_t tailLen) {
         auto* fnTarget = reinterpret_cast<uint8_t*>(base + rva);
         if (std::memcmp(fnTarget, expected, patchLen) != 0) {
-            return false;
+            return;
         }
         uint8_t* q = trampStart;
         const uint8_t saveLeaf[] = {
@@ -329,13 +331,7 @@ void __cdecl InstallTitleXMemProbes(
         const uint64_t contAddr = static_cast<uint64_t>(base + rva + patchLen);
         std::memcpy(q, &contAddr, sizeof(contAddr));
         q += sizeof(contAddr);
-        ::FlushInstructionCache(::GetCurrentProcess(), trampStart, static_cast<SIZE_T>(q - trampStart));
-
-        DWORD oldLeafProt = 0;
-        if (!::VirtualProtect(fnTarget, patchLen, PAGE_EXECUTE_READWRITE, &oldLeafProt)) {
-            return false;
-        }
-        uint8_t patch[20]{};
+        auto* patch = replacement[patchCount];
         patch[0] = 0xFFu;
         patch[1] = 0x25u;
         const uint64_t trampTarget = reinterpret_cast<uint64_t>(trampStart);
@@ -343,49 +339,51 @@ void __cdecl InstallTitleXMemProbes(
         for (size_t i = 14u; i < patchLen; ++i) {
             patch[i] = 0x90u;
         }
-        std::memcpy(fnTarget, patch, patchLen);
-        ::FlushInstructionCache(::GetCurrentProcess(), fnTarget, patchLen);
-        DWORD dummyLeaf = 0;
-        ::VirtualProtect(fnTarget, patchLen, oldLeafProt, &dummyLeaf);
-        return true;
+        patches[patchCount++] = {fnTarget, expected, patch, patchLen};
     };
 
+    constexpr uint8_t kRefPrologue[16] = {
+        0x48u, 0x8Bu, 0x05u, 0x21u, 0xC9u, 0x12u, 0x07u,
+        0x41u, 0x89u, 0xC8u,
+        0x41u, 0xB9u, 0x0Fu, 0x05u, 0x00u, 0x00u,
+    };
+    constexpr uint8_t kUnrefPrologue[17] = {
+        0x48u, 0x8Bu, 0x15u, 0x71u, 0x72u, 0x0Du, 0x07u,
+        0x89u, 0xC8u,
+        0x89u, 0xC9u,
+        0x41u, 0xB8u, 0x0Fu, 0x05u, 0x00u, 0x00u,
+    };
     if (g_buddyRefRing) {
-        constexpr uint8_t kRefPrologue[16] = {
-            0x48u, 0x8Bu, 0x05u, 0x21u, 0xC9u, 0x12u, 0x07u,
-            0x41u, 0x89u, 0xC8u,
-            0x41u, 0xB9u, 0x0Fu, 0x05u, 0x00u, 0x00u,
-        };
-        constexpr uint8_t kUnrefPrologue[17] = {
-            0x48u, 0x8Bu, 0x15u, 0x71u, 0x72u, 0x0Du, 0x07u,
-            0x89u, 0xC8u,
-            0x89u, 0xC9u,
-            0x41u, 0xB8u, 0x0Fu, 0x05u, 0x00u, 0x00u,
-        };
-        (void)installLeafHook(
+        buildLeafPatch(
             0x931E0u, kRefPrologue, sizeof(kRefPrologue),
             static_cast<uint8_t*>(mem) + 256u, reinterpret_cast<void*>(&OnBuddyRefProbe),
             0xB8u, kRefPrologue + 7u, sizeof(kRefPrologue) - 7u);
-        (void)installLeafHook(
+        buildLeafPatch(
             0xE8890u, kUnrefPrologue, sizeof(kUnrefPrologue),
             static_cast<uint8_t*>(mem) + 512u, reinterpret_cast<void*>(&OnBuddyUnrefProbe),
             0xBAu, kUnrefPrologue + 7u, sizeof(kUnrefPrologue) - 7u);
     }
 
+    uint8_t jmpPatch[16] = {0xFFu, 0x25u};
+    const uint64_t trampAddr = reinterpret_cast<uint64_t>(mem);
+    std::memcpy(jmpPatch + 6, &trampAddr, sizeof(trampAddr));
+    jmpPatch[14] = jmpPatch[15] = 0x90u;
+    patches[patchCount++] = {target, kExpectedPrologue, jmpPatch, sizeof(jmpPatch)};
+
     DWORD oldProt = 0;
-    if (::VirtualProtect(target, 16u, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        uint8_t jmpPatch[16] = {
-            0xFFu, 0x25u, 0x00u, 0x00u, 0x00u, 0x00u,
-            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-            0x90u, 0x90u,
-        };
-        const uint64_t trampAddr = reinterpret_cast<uint64_t>(mem);
-        std::memcpy(jmpPatch + 6, &trampAddr, sizeof(trampAddr));
-        std::memcpy(target, jmpPatch, sizeof(jmpPatch));
-        ::FlushInstructionCache(::GetCurrentProcess(), target, 16u);
-        DWORD dummy = 0;
-        ::VirtualProtect(target, 16u, oldProt, &dummy);
+    if (::VirtualProtect(mem, 4096u, PAGE_EXECUTE_READ, &oldProt)) {
+        ::FlushInstructionCache(::GetCurrentProcess(), mem, 4096u);
+        g_xmemHost = host;
+        g_buddyFreeExeBase = base;
+        g_buddyFreeExeEnd = base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+        if (writeCode(patches, patchCount)) {
+            g_probeInstalled = true;
+            return;
+        }
     }
+    if (g_buddyRefRing) ::VirtualFree(g_buddyRefRing, 0, MEM_RELEASE);
+    g_buddyRefRing = nullptr;
+    ::VirtualFree(mem, 0, MEM_RELEASE);
 }
 
 } // namespace vicebox_hooks
