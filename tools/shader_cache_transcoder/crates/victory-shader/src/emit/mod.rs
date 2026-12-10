@@ -4866,17 +4866,30 @@ mod barycentric_tests {
             shader
         };
 
-        // 1) Integer-only image_load (v_lshrrev_b32) -> textureLoad.i32
-        let int_load = build_load_cs(&[0x2C00_0A84]); // v_lshrrev_b32 v0, 4, v5
-        if let Some(ir_txt) = super::tests::dump_dxil(&int_load.dxil) {
-            assert!(
-                ir_txt.contains("dx.op.textureLoad.i32"),
-                "integer-only image_load must use textureLoad.i32:\n{ir_txt}"
-            );
-            assert!(
-                !ir_txt.contains("dx.op.textureLoad.f32"),
-                "integer-only image_load must not use textureLoad.f32"
-            );
+        // 1) Integer-consuming image_load (v_lshrrev_b32 or v_cmp_gt_u32 depth != 0)
+        // must remain textureLoad.f32 (0x409) so float depth/color SRVs are never
+        // misclassified as Texture2D<4xU32> + textureLoad.i32.
+        for (label, load_body) in [
+            ("v_lshrrev_b32", &[0x2C00_0A84u32][..]),
+            (
+                "v_cmp_gt_u32_depth_nonzero",
+                &[
+                    0x7D88_0A80, // v_cmp_gt_u32 vcc_lo, 0, v5
+                    0x0200_0A80, // v_cndmask_b32 v0, 0, v5, vcc_lo
+                ][..],
+            ),
+        ] {
+            let load_shader = build_load_cs(load_body);
+            if let Some(ir_txt) = super::tests::dump_dxil(&load_shader.dxil) {
+                assert!(
+                    ir_txt.contains("dx.op.textureLoad.f32"),
+                    "{label}: image_load must stay textureLoad.f32:\n{ir_txt}"
+                );
+                assert!(
+                    !ir_txt.contains("dx.op.textureLoad.i32"),
+                    "{label}: image_load must not use textureLoad.i32"
+                );
+            }
         }
 
         // 2) Float abs (v_and_b32 0x7FFF_FFFF -> v_add_f32) stays textureLoad.f32
@@ -4989,6 +5002,42 @@ mod barycentric_tests {
                     && ir_txt.contains("dx.op.textureStore.f32"),
                 "tail-merged dual-format PHI store must emit both i32 and f32 paths:\n{ir_txt}"
             );
+        }
+
+        // 8) Unsigned 32-bit min/max/med3 stores (used by RDNA2 on non-negative
+        // IEEE-754 floats such as CS_MinMax_Float_*) must stay textureStore.f32.
+        let vop3_min3 = [0xD553_0002u32, 0x0402_0300]; // v_min3_u32 v2, v0, v1, v0
+        let vop3_max3 = [0xD556_0002u32, 0x0402_0300]; // v_max3_u32 v2, v0, v1, v0
+        let vop3_med3 = [0xD559_0002u32, 0x0402_0300]; // v_med3_u32 v2, v0, v1, v0
+        let float_minmax_cases: [(&str, &[u32]); 7] = [
+            ("v_min_u32", &[0x2604_0300]),                // v_min_u32 v2, v0, v1
+            ("v_max_u32", &[0x2804_0300]),                // v_max_u32 v2, v0, v1
+            ("v_min3_u32", &vop3_min3),
+            ("v_max3_u32", &vop3_max3),
+            ("v_med3_u32", &vop3_med3),
+            ("s_min_u32", &[0x8383_8100, 0x7E04_0203]),   // s_min_u32 s3, s0, 1; v_mov_b32 v2, s3
+            ("s_max_u32", &[0x8483_8100, 0x7E04_0203]),   // s_max_u32 s3, s0, 1; v_mov_b32 v2, s3
+        ];
+        for (label, producer) in float_minmax_cases {
+            let mut body = producer.to_vec();
+            body.extend_from_slice(&[
+                0x7E06_0302, // v_mov_b32 v3, v2
+                0x7E08_0302, // v_mov_b32 v4, v2
+                0x7E0A_0302, // v_mov_b32 v5, v2
+                0xF020_0F08,
+                0x0002_0200, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf dim:2D unorm
+            ]);
+            let shader = build_store_cs(&body);
+            if let Some(ir_txt) = super::tests::dump_dxil(&shader.dxil) {
+                assert!(
+                    ir_txt.contains("dx.op.textureStore.f32"),
+                    "{label} store must stay textureStore.f32:\n{ir_txt}"
+                );
+                assert!(
+                    !ir_txt.contains("dx.op.textureStore.i32"),
+                    "{label} store must not be classified as textureStore.i32"
+                );
+            }
         }
     }
 }
