@@ -54,7 +54,7 @@ BCPack results. Keep `data.bin` and `index.bin` together when relocating an
 existing cache. The launcher accepts an absolute path override via
 `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`.
 
-The WPF launcher and `-Action play` use the manifest's `mapped.config_ini`, package work directory and required runtime files. Playable launches read diagnostics, timeout, input and D3D12 launch options from `[Launcher]`. FSR settings use `[Upscaler]`, including `fsrSharpness=default` for the title's sharpness. Menu PSO warmup uses `[ShaderPrewarm] menuPrewarmMode`.
+The WPF launcher and `-Action play` use the manifest's `mapped.config_ini`, package work directory and required runtime files. Playable launches read diagnostics, timeout, input and D3D12 launch options from `[Launcher]`. FSR settings use `[Upscaler]`, including `fsrSharpness=default` for the title's sharpness. For the current lighting and synchronization investigation the title's manifest defaults `PC_COMPAT_BENCHMARK_UPSCALER_OFF=1` and the INI selects `Off`. The compatibility output path remains available but temporal FSR upscale is bypassed. Override the process environment to `PC_COMPAT_BENCHMARK_UPSCALER_OFF=0` and explicitly select `FSR` to opt back in; this lock is title-local, not a BoxPCXS runtime default. Menu PSO warmup uses `[ShaderPrewarm] menuPrewarmMode`.
 
 Launcher **Stop** asks the diagnostic runner to close the title. Runner waits for the title to exit, restores staged original DLLs, and unmaps the drive. After an interrupted session, run `pwsh -NoProfile -File ..\boxpcxs-runner\mapped\launch_mapped.ps1 -Manifest .\runner-manifest.json -CleanupOnly` to clean that manifest's stale staging files and matching mapping.
 
