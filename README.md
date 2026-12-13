@@ -47,7 +47,7 @@ The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live 
 
 The 2026-12-14 XSX debug run in `runner/build/xsx_20261214/gather-sparse/` created 76 of 2,689 compute PSOs. The mipmap, BC3 and BC1 programs reached binding. The recorder logged 12,720 native dispatches, no failed closes, no graphics draws and no 3D frames. The debug layer reported no errors or warnings. Clear-only presents do not measure game performance.
 
-The next failing bind is `CS_Prop_BatchCull` (`ecbd5adb763cc5cdfca5bd5bd7b2f1a1`). It needs two tables and a root CBV. Creation returned `DXGI_ERROR_UNSUPPORTED` with a null output at `0xD0C46C8A0`. In this run the title loaded the same field (`R13 + 0x120`) into RDX at RVA `0x248C6E9`, then read `[RDX + 0x10]` at `0x248C700` before calling the command list. For diagnostics match the output address within each process. The earlier bind site at `0x248C30D` also serves multiple programs.
+The next failing bind is `CS_Prop_BatchCull` (`ecbd5adb763cc5cdfca5bd5bd7b2f1a1`). It needs two tables, a CBV in the second table and one 32-bit root constant. PSV0 describes the constant as `b500` in space 0. RTS0 parameter 2 has type 1 and payload `(500, 0, 1)`. Creation returned `DXGI_ERROR_UNSUPPORTED` with a null output at `0xD0C46C8A0`. In this run the title loaded the same field (`R13 + 0x120`) into RDX at RVA `0x248C6E9`, then read `[RDX + 0x10]` at `0x248C700` before calling the command list. For diagnostics match the output address within each process. The earlier bind site at `0x248C30D` also serves multiple programs.
 
 Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
 BCPack results. Keep `data.bin` and `index.bin` together when relocating an
