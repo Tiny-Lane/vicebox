@@ -43,7 +43,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 ## Launch and playtest
 
-The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. The title currently reaches its entry point but cannot render 3D. In an XSX run with upscaling off, all 2,689 compute creation requests at slot `0x1F0` carried native XDAT/XBCH entries. The current runtime returned `DXGI_ERROR_UNSUPPORTED` for all of them. The first failed dispatch at slot `0x70` had no bound PSO. Check `scene3d_presented` and `close_fail` before interpreting frame counts.
+The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. The title currently reaches its entry point but cannot render 3D. In an XSX run with upscaling off, all 2,689 compute creation requests at slot `0x1F0` carried native XDAT/XBCH entries. In a 35-second diagnostic run the integrated C++ frontend created five PSOs for programs with no resource writes. The remaining 2,684 requests returned DXGI_ERROR_UNSUPPORTED. Six constant-store programs required a table layout that disagreed with the registered root. Do not remap those descriptors without dispatch-time binding evidence. The first failed dispatch at slot `0x70` had no bound PSO. Check `scene3d_presented` and `close_fail` before interpreting frame counts.
 
 Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
 BCPack results. Keep `data.bin` and `index.bin` together when relocating an
