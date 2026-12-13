@@ -25,7 +25,6 @@ runner/work/
 *.dll
 *.lib
 *.psolib
-*.pcshp
 *.rsp
 *.log
 *.tmp
