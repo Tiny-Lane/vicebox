@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -12,18 +11,11 @@ using PcCompatLauncher.Services;
 
 namespace PcCompatLauncher.ViewModels;
 
-// ViewModel coordinating launcher settings, INI persistence, shader precompilation, and game sessions.
+// Coordinates launcher settings, INI persistence and mapped sessions.
 public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 {
     private const int MaxLogLines = 2000;
     // The native worker controller and standalone diagnostics share this stdout contract.
-    private static readonly Regex ProgressRegex = new(
-        @"^\[(?<done>\d+)/(?<total>\d+)\]\s+compiled=(?<compiled>\d+)\s+driver_warmed=(?<warmed>\d+)\s+cached=(?<cached>\d+)\s+failed=(?<failed>\d+)\s+elapsed=(?<elapsed>[0-9.]+)s",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex SummaryRegex = new(
-        @"^Summary:\s+total=(?<total>\d+)\s+compiled=(?<compiled>\d+)\s+driver_warmed=(?<warmed>\d+)\s+cached=(?<cached>\d+)\s+failed=(?<failed>\d+)\s+skipped=(?<skipped>\d+)\s+elapsed=(?<elapsed>[0-9.]+)s",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
     private readonly WorkspacePaths _paths;
     private readonly SettingsStore _settingsStore;
     private readonly LaunchSessionService _launchService;
@@ -32,13 +24,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private LauncherSettings _settings;
     private bool _isRunning;
-    private bool _isPrecompiling;
-    private string _precompileStage = "Compute";
-    private bool _launchAfterPrecompile;
-    private bool _hasPrecompileStatus;
-    private bool _isPrecompileIndeterminate;
-    private double _precompileProgressPercent;
-    private string _precompileStatusText = string.Empty;
     private bool _isConsoleExpanded;
     private string _statusText = "Ready";
     private string _consoleOutput = string.Empty;
@@ -84,12 +69,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     ];
 
     public RelayCommand LaunchCommand { get; }
-    public RelayCommand PrecompileCommand { get; }
     public RelayCommand StopCommand { get; }
     public RelayCommand SaveSettingsCommand { get; }
     public RelayCommand OpenLogsFolderCommand { get; }
     public RelayCommand OpenIniCommand { get; }
-    public RelayCommand BrowseShaderPackCommand { get; }
     public RelayCommand BrowsePsoCacheCommand { get; }
     public RelayCommand ClearConsoleCommand { get; }
 
@@ -105,12 +88,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _launchService.SessionExited += OnSessionExited;
 
         LaunchCommand = new RelayCommand(Launch, () => !IsRunning);
-        PrecompileCommand = new RelayCommand(PrecompileShaders, () => !IsRunning);
         StopCommand = new RelayCommand(Stop, () => IsRunning);
         SaveSettingsCommand = new RelayCommand(SaveSettings, () => !IsRunning);
         OpenLogsFolderCommand = new RelayCommand(OpenLogsFolder);
         OpenIniCommand = new RelayCommand(OpenIni);
-        BrowseShaderPackCommand = new RelayCommand(BrowseShaderPack, () => !IsRunning);
         BrowsePsoCacheCommand = new RelayCommand(BrowsePsoCache, () => !IsRunning);
         ClearConsoleCommand = new RelayCommand(ClearConsole);
     }
@@ -194,25 +175,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public string FsrSharpnessDisplay =>
         _settings.FsrSharpness?.ToString("0.00", CultureInfo.InvariantCulture) ?? string.Empty;
 
-    public IReadOnlyList<OptionItem> MenuPrewarmOptions { get; } =
-    [
-        new("Auto", "Auto"),
-        new("On", "Enabled"),
-        new("Off", "Disabled"),
-        new("ColdOnly", "Cold cache only")
-    ];
-
-    public string MenuPrewarmMode
-    {
-        get => _settings.MenuPrewarmMode;
-        set
-        {
-            if (_settings.MenuPrewarmMode == value) return;
-            _settings.MenuPrewarmMode = value;
-            OnPropertyChanged();
-        }
-    }
-
     public bool NativeHost
     {
         get => _settings.NativeHost;
@@ -264,19 +226,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public string VSyncLabel => _settings.VSyncEnabled ? "On" : "Off";
 
-    public string TranslatedShaderPack
-    {
-        get => _settings.TranslatedShaderPack;
-        set
-        {
-            if (_settings.TranslatedShaderPack != value)
-            {
-                _settings.TranslatedShaderPack = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
     public string PsoCacheDir
     {
         get => _settings.PsoCacheDir;
@@ -285,19 +234,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (_settings.PsoCacheDir != value)
             {
                 _settings.PsoCacheDir = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    public bool ShaderPrewarm
-    {
-        get => _settings.ShaderPrewarm;
-        set
-        {
-            if (_settings.ShaderPrewarm != value)
-            {
-                _settings.ShaderPrewarm = value;
                 OnPropertyChanged();
             }
         }
@@ -324,19 +260,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (_settings.InPlaceHeap != value)
             {
                 _settings.InPlaceHeap = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    public bool LazyTranslatedPso
-    {
-        get => _settings.LazyTranslatedPso;
-        set
-        {
-            if (_settings.LazyTranslatedPso != value)
-            {
-                _settings.LazyTranslatedPso = value;
                 OnPropertyChanged();
             }
         }
@@ -418,57 +341,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CanEditSettings));
                 LaunchCommand.RaiseCanExecuteChanged();
-                PrecompileCommand.RaiseCanExecuteChanged();
                 StopCommand.RaiseCanExecuteChanged();
                 SaveSettingsCommand.RaiseCanExecuteChanged();
-                BrowseShaderPackCommand.RaiseCanExecuteChanged();
                 BrowsePsoCacheCommand.RaiseCanExecuteChanged();
             }
         }
     }
 
     public bool CanEditSettings => !IsRunning;
-
-    public bool IsPrecompileBarVisible => _isPrecompiling || _hasPrecompileStatus;
-
-    public bool IsPrecompileIndeterminate
-    {
-        get => _isPrecompileIndeterminate;
-        private set
-        {
-            if (_isPrecompileIndeterminate != value)
-            {
-                _isPrecompileIndeterminate = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    public double PrecompileProgressPercent
-    {
-        get => _precompileProgressPercent;
-        private set
-        {
-            if (Math.Abs(_precompileProgressPercent - value) > 0.01)
-            {
-                _precompileProgressPercent = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    public string PrecompileStatusText
-    {
-        get => _precompileStatusText;
-        private set
-        {
-            if (_precompileStatusText != value)
-            {
-                _precompileStatusText = value;
-                OnPropertyChanged();
-            }
-        }
-    }
 
     public bool IsConsoleExpanded
     {
@@ -518,72 +398,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             ClearConsole();
             IsConsoleExpanded = true;
 
-            if (_settings.ShaderPrewarm &&
-                !_paths.HasCompiledPsoLibrary(_settings.PsoCacheDir) &&
-                File.Exists(_paths.PrecompileScriptPath))
-            {
-                _launchAfterPrecompile = true;
-                StartPrecompileInternal();
-            }
-            else
-            {
-                _launchAfterPrecompile = false;
-                StatusText = "Running";
-                IsRunning = true;
-                AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Starting game session...");
-                _launchService.Start();
-            }
+            StatusText = "Running";
+            IsRunning = true;
+            AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Starting game session...");
+            _launchService.Start();
         }
         catch (Exception ex)
         {
             IsRunning = false;
-            _isPrecompiling = false;
-            _launchAfterPrecompile = false;
-            IsPrecompileIndeterminate = false;
             StatusText = "Launch Failed";
             AppendLogLine($"[error] {ex.Message}");
             MessageBox.Show(ex.Message, "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
-    }
-
-    private void PrecompileShaders()
-    {
-        try
-        {
-            _settingsStore.Save(_settings);
-            ClearConsole();
-            IsConsoleExpanded = true;
-            _launchAfterPrecompile = false;
-            StartPrecompileInternal();
-        }
-        catch (Exception ex)
-        {
-            IsRunning = false;
-            _isPrecompiling = false;
-            _launchAfterPrecompile = false;
-            IsPrecompileIndeterminate = false;
-            StatusText = "Precompile Failed";
-            PrecompileStatusText = ex.Message;
-            _hasPrecompileStatus = true;
-            OnPropertyChanged(nameof(IsPrecompileBarVisible));
-            AppendLogLine($"[error] {ex.Message}");
-            MessageBox.Show(ex.Message, "Precompile Error", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-    }
-
-    private void StartPrecompileInternal()
-    {
-        _precompileStage = "Compute";
-        _isPrecompiling = true;
-        _hasPrecompileStatus = true;
-        IsPrecompileIndeterminate = true;
-        PrecompileProgressPercent = 0.0;
-        PrecompileStatusText = "Preparing shader precompiler...";
-        OnPropertyChanged(nameof(IsPrecompileBarVisible));
-        StatusText = "Precompiling Shaders";
-        IsRunning = true;
-        AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Precompiling compute shaders...");
-        _launchService.StartPrecompile(_settings);
     }
 
     private async void Stop()
@@ -652,38 +478,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void BrowseShaderPack()
-    {
-        OpenFileDialog dialog = new()
-        {
-            Title = "Select Translated Shader Pack",
-            Filter = "Shader Pack (*.pcshp)|*.pcshp|All Files (*.*)|*.*",
-            CheckFileExists = true
-        };
-
-        if (!string.IsNullOrWhiteSpace(TranslatedShaderPack))
-        {
-            string? initialDir = Path.GetDirectoryName(TranslatedShaderPack);
-            if (!string.IsNullOrEmpty(initialDir) && Directory.Exists(initialDir))
-            {
-                dialog.InitialDirectory = initialDir;
-            }
-        }
-        else if (Directory.Exists(_paths.DefaultPsoCacheDir))
-        {
-            dialog.InitialDirectory = _paths.DefaultPsoCacheDir;
-        }
-        else if (Directory.Exists(_paths.CompatRoot))
-        {
-            dialog.InitialDirectory = _paths.CompatRoot;
-        }
-
-        if (dialog.ShowDialog() == true)
-        {
-            TranslatedShaderPack = dialog.FileName;
-        }
-    }
-
     private void BrowsePsoCache()
     {
         OpenFolderDialog dialog = new()
@@ -721,104 +515,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _dispatcher.BeginInvoke(() =>
         {
             AppendLogLine(line);
-            if (_isPrecompiling)
-            {
-                UpdatePrecompileProgress(line);
-            }
         });
     }
 
-    private void UpdatePrecompileProgress(string line)
-    {
-        if (line == "Starting captured Graphics PSO prewarm...")
-        {
-            _precompileStage = "Graphics";
-            IsPrecompileIndeterminate = true;
-            PrecompileStatusText = "Preparing captured Graphics PSOs...";
-            return;
-        }
-        if (line == "Graphics prewarm skipped: no captured replay records")
-        {
-            IsPrecompileIndeterminate = false;
-            PrecompileProgressPercent = 100.0;
-            PrecompileStatusText = "Compute prewarm complete. No captured Graphics PSOs available.";
-            return;
-        }
-        Match m = ProgressRegex.Match(line);
-        if (m.Success &&
-            int.TryParse(m.Groups["done"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int done) &&
-            int.TryParse(m.Groups["total"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int total) &&
-            total > 0)
-        {
-            double pct = Math.Clamp(done * 100.0 / total, 0.0, 100.0);
-            IsPrecompileIndeterminate = false;
-            PrecompileProgressPercent = pct;
-            PrecompileStatusText =
-                $"Precompiling {_precompileStage} {done}/{total} ({pct:0}%): compiled={m.Groups["compiled"].Value}, warmed={m.Groups["warmed"].Value}, cached={m.Groups["cached"].Value}, failed={m.Groups["failed"].Value}, {m.Groups["elapsed"].Value}s";
-            StatusText = $"Precompiling ({pct:0}%)";
-            return;
-        }
-
-        Match s = SummaryRegex.Match(line);
-        if (s.Success)
-        {
-            IsPrecompileIndeterminate = false;
-            PrecompileProgressPercent = 100.0;
-            PrecompileStatusText =
-                $"{_precompileStage} precompile complete ({s.Groups["total"].Value} total): compiled={s.Groups["compiled"].Value}, warmed={s.Groups["warmed"].Value}, cached={s.Groups["cached"].Value}, failed={s.Groups["failed"].Value}, {s.Groups["elapsed"].Value}s";
-        }
-    }
-
-    private void OnSessionExited(SessionKind kind, int exitCode, bool wasStopped)
+    private void OnSessionExited(int exitCode, bool wasStopped)
     {
         _dispatcher.BeginInvoke(() =>
         {
-            if (kind == SessionKind.Precompile)
-            {
-                _isPrecompiling = false;
-                IsPrecompileIndeterminate = false;
-                bool continueLaunch = _launchAfterPrecompile && !wasStopped && exitCode == 0;
-                _launchAfterPrecompile = false;
-
-                if (continueLaunch)
-                {
-                    AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Shader prewarm complete; launching game...");
-                    try
-                    {
-                        StatusText = "Running";
-                        _launchService.Start();
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        IsRunning = false;
-                        StatusText = "Launch Failed";
-                        AppendLogLine($"[error] {ex.Message}");
-                        MessageBox.Show(ex.Message, "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                        return;
-                    }
-                }
-
-                IsRunning = false;
-                if (wasStopped)
-                {
-                    StatusText = "Precompile Stopped";
-                    PrecompileStatusText = "Precompile cancelled.";
-                }
-                else if (exitCode == 0)
-                {
-                    StatusText = "Precompile Ready";
-                    PrecompileProgressPercent = 100.0;
-                }
-                else
-                {
-                    StatusText = $"Precompile Failed ({exitCode})";
-                    PrecompileStatusText = $"Precompile failed (exit code {exitCode}).";
-                }
-                AppendLogLine($"[{DateTime.Now:HH:mm:ss}] Precompile finished (exit code {exitCode}).");
-                return;
-            }
-
             // F1 can save settings while the launcher is open. Reload before
             // another launch so the model cannot overwrite those changes.
             try

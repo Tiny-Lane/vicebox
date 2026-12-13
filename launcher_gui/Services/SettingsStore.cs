@@ -29,12 +29,9 @@ public sealed class SettingsStore
             UpscalerQuality = "Quality",
             OverlayEnabled = true,
             VSyncEnabled = false,
-            TranslatedShaderPack = _paths.ResolveShaderPack(),
             PsoCacheDir = _paths.DefaultPsoCacheDir,
-            ShaderPrewarm = true,
             GpuUploadHeap = true,
             InPlaceHeap = "auto",
-            LazyTranslatedPso = true,
             NoDebugger = true,
             DebugLayer = false,
             TraceLog = false,
@@ -80,11 +77,6 @@ public sealed class SettingsStore
             settings.FsrSharpness = Math.Clamp(sharpness, 0.0, 1.0);
         }
 
-        if (doc.TryGetValue("ShaderPrewarm", "menuPrewarmMode", out string menuPrewarm, stripInlineComment: true))
-        {
-            settings.MenuPrewarmMode = NormalizeMenuPrewarmMode(menuPrewarm);
-        }
-
         if (doc.TryGetValue("Overlay", "overlayEnabled", out string overlayText, stripInlineComment: true) &&
             TryParseBool(overlayText, out bool overlayEnabled))
         {
@@ -97,21 +89,10 @@ public sealed class SettingsStore
             settings.VSyncEnabled = vsync;
         }
 
-        if (doc.TryGetValue("Launcher", "translatedShaderPack", out string shaderPack))
-        {
-            settings.TranslatedShaderPack = shaderPack;
-        }
-
         if (doc.TryGetValue("Launcher", "psoCacheDir", out string psoCacheDir) &&
             !string.IsNullOrWhiteSpace(psoCacheDir))
         {
             settings.PsoCacheDir = psoCacheDir;
-        }
-
-        if (doc.TryGetValue("Launcher", "shaderPrewarm", out string prewarmText, stripInlineComment: true) &&
-            TryParseBool(prewarmText, out bool prewarm))
-        {
-            settings.ShaderPrewarm = prewarm;
         }
 
         if (doc.TryGetValue("Launcher", "gpuUploadHeap", out string gpuUploadText, stripInlineComment: true) &&
@@ -123,12 +104,6 @@ public sealed class SettingsStore
         if (doc.TryGetValue("Launcher", "inPlaceHeap", out string inPlaceText, stripInlineComment: true))
         {
             settings.InPlaceHeap = NormalizeInPlaceHeap(inPlaceText, settings.InPlaceHeap);
-        }
-
-        if (doc.TryGetValue("Launcher", "lazyTranslatedPso", out string lazyPsoText, stripInlineComment: true) &&
-            TryParseBool(lazyPsoText, out bool lazyPso))
-        {
-            settings.LazyTranslatedPso = lazyPso;
         }
 
         if (doc.TryGetValue("Launcher", "noDebugger", out string noDbgText, stripInlineComment: true) &&
@@ -199,18 +174,14 @@ public sealed class SettingsStore
 
         doc.SetValue("Upscaler", "fsrSharpness", settings.FsrSharpness is double sharpness
             ? Math.Clamp(sharpness, 0, 1).ToString("0.###", CultureInfo.InvariantCulture) : "default");
-        doc.SetValue("ShaderPrewarm", "menuPrewarmMode", NormalizeMenuPrewarmMode(settings.MenuPrewarmMode));
         doc.RemoveValue("Launcher", "fsrSharpness");
         doc.RemoveValue("Launcher", "resolutionScale");
 
         // Launcher-owned settings persisted alongside runtime config.
         doc.SetValue("Launcher", "vsync", settings.VSyncEnabled ? "1" : "0");
-        doc.SetValue("Launcher", "translatedShaderPack", settings.TranslatedShaderPack.Trim());
         doc.SetValue("Launcher", "psoCacheDir", settings.PsoCacheDir.Trim());
-        doc.SetValue("Launcher", "shaderPrewarm", settings.ShaderPrewarm ? "1" : "0");
         doc.SetValue("Launcher", "gpuUploadHeap", settings.GpuUploadHeap ? "1" : "0");
         doc.SetValue("Launcher", "inPlaceHeap", NormalizeInPlaceHeap(settings.InPlaceHeap));
-        doc.SetValue("Launcher", "lazyTranslatedPso", settings.LazyTranslatedPso ? "1" : "0");
         doc.SetValue("Launcher", "noDebugger", settings.NoDebugger ? "1" : "0");
         doc.SetValue("Launcher", "debugLayer", settings.DebugLayer ? "1" : "0");
         doc.SetValue("Launcher", "traceLog", settings.TraceLog ? "1" : "0");
@@ -273,15 +244,6 @@ public sealed class SettingsStore
             _ => 1.0 / 1.5
         };
     }
-
-    private static string NormalizeMenuPrewarmMode(string input) =>
-        input.Trim().ToLowerInvariant() switch
-        {
-            "1" or "on" or "true" or "yes" => "On",
-            "0" or "off" or "false" or "no" => "Off",
-            "coldonly" or "cold_only" or "cold" => "ColdOnly",
-            _ => "Auto"
-        };
 
     private static bool TryParseBool(string text, out bool result)
     {

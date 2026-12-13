@@ -25,7 +25,7 @@ By default, `runner-manifest.json` expects `vicebox`, `boxpcxs`, and `boxpcxs-ru
 <title_root>/                  # Read-only Americas v1.0.2.1 directory (game_scarlett_master.exe, shaders.rpf, layout_*_xs.xml, ...)
   project/
     boxpcxs/                   # Generic Scarlett -> Windows x64 compatibility DLLs + boxpcxs-host.exe
-    boxpcxs-runner/            # Generic mapped launcher, diag, playtest, and PSO precompiler
+    boxpcxs-runner/            # Mapped launcher, diagnostics and playtests
     vicebox/                   # This repository
 ```
 
@@ -41,20 +41,16 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Jobs 6
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Jobs 6
 ```
 
-## Launch, Playtest & Prewarm (via `boxpcxs-runner`)
+## Launch and playtest
 
-`../boxpcxs-runner` uses `./runner-manifest.json` for launch, playtest, telemetry, and PSO prewarming. Generate the shader pack before launching or prewarming against a clean cache. The manifest uses `cache/translated_shaders_rtx4070/` for the pack and generated PSO cache. The BoxPCXS transcoder resolves `shaders.inputs` under `mapped.game_root`, writes `mapped.default_shader_pack`, and applies the manifest's raw-view, half-view and mesh-linking defaults. [Shader transcoder guide](https://github.com/Tiny-Lane/boxpcxs/tree/main/tools/shader_cache_transcoder)
-
-```powershell
-pwsh -NoProfile -File ..\boxpcxs\tools\shader_cache_transcoder\build_and_translate.ps1 -Manifest .\runner-manifest.json
-```
+The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. The title currently reaches its entry point but cannot render 3D. In an XSX run with upscaling off, all 2,689 compute creation requests at slot `0x1F0` carried native XDAT/XBCH entries. The current runtime returned `DXGI_ERROR_UNSUPPORTED` for all of them. The first failed dispatch at slot `0x70` had no bound PSO. Check `scene3d_presented` and `close_fail` before interpreting frame counts.
 
 Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
 BCPack results. Keep `data.bin` and `index.bin` together when relocating an
 existing cache. The launcher accepts an absolute path override via
 `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`.
 
-The WPF launcher and `-Action play` use the manifest's `mapped.config_ini`, package work directory and required runtime files. Playable launches read diagnostics, timeout, input and D3D12 launch options from `[Launcher]`. FSR settings use `[Upscaler]`, including `fsrSharpness=default` for the title's sharpness. For the current lighting and synchronization investigation the title's manifest defaults `PC_COMPAT_BENCHMARK_UPSCALER_OFF=1` and the INI selects `Off`. The compatibility output path remains available but temporal FSR upscale is bypassed. Override the process environment to `PC_COMPAT_BENCHMARK_UPSCALER_OFF=0` and explicitly select `FSR` to opt back in; this lock is title-local, not a BoxPCXS runtime default. Menu PSO warmup uses `[ShaderPrewarm] menuPrewarmMode`.
+The WPF launcher and `-Action play` share the manifest INI, work directory and required runtime files. The launcher starts the mapped session directly. Diagnostics, timeout, input and the native PSO directory use `[Launcher]`. The title defaults to `PC_COMPAT_BENCHMARK_UPSCALER_OFF=1` and `[Upscaler] upscalerMode=Off`. To opt into FSR, set the environment override to `0` and select `FSR`.
 
 Launcher **Stop** asks the diagnostic runner to close the title. Runner waits for the title to exit, restores staged original DLLs, and unmaps the drive. After an interrupted session, run `pwsh -NoProfile -File ..\boxpcxs-runner\mapped\launch_mapped.ps1 -Manifest .\runner-manifest.json -CleanupOnly` to clean that manifest's stale staging files and matching mapping.
 
@@ -70,10 +66,6 @@ pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json
 
 # Read-only analysis of an existing verification directory
 pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action analyze -AnalyzeDir .\runner\build\<verify_dir>
-
-# Offline Compute / Graphics PSO prewarming
-pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-KnownCompute', '-StaticOnly', '-Processes', '4', '-Jobs', '2', '-BatchSize', '40')
-pwsh -NoProfile -File ..\boxpcxs-runner\run.ps1 -Manifest .\runner-manifest.json -Action precompile -NativeHost -PrecompileArgs @('-Graphics', '-Processes', '6', '-BatchSize', '12')
 ```
 
 To configure Gaming Services local-provider override for standalone tests, run `..\boxpcxs\tools\Setup-LocalGamingServices.ps1`.
@@ -93,6 +85,6 @@ ViceBox uses [Apache-2.0](LICENSE).
 ## Companion Repositories
 
 - [Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs) -- generic C++20 Xbox Series X|S (Scarlett / GDKX) to Windows x64 runtime compatibility layer
-- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
+- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, mapped-package launcher, diagnostic collector and automated test framework
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- deterministic Windows/Xbox Scarlett 3D voxel workload and stress benchmark
 - [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`

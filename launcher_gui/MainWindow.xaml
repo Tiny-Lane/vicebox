@@ -14,7 +14,6 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <!-- Header -->
@@ -151,24 +150,10 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
-                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Translated Shader Pack" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="PSO Cache Directory" VerticalAlignment="Center" Margin="0,0,12,14"/>
                         <Grid Grid.Row="0" Grid.Column="1" Margin="0,0,0,14">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox Grid.Column="0" Text="{Binding TranslatedShaderPack, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
-                            <Button Grid.Column="1" Content="Browse..." Command="{Binding BrowseShaderPackCommand}" MinWidth="84"/>
-                        </Grid>
-
-                        <TextBlock Grid.Row="1" Grid.Column="0" Text="PSO Cache Directory" VerticalAlignment="Center" Margin="0,0,12,14"/>
-                        <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,0,14">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -177,15 +162,15 @@
                             <Button Grid.Column="1" Content="Browse..." Command="{Binding BrowsePsoCacheCommand}" MinWidth="84"/>
                         </Grid>
 
-                        <TextBlock Grid.Row="2" Grid.Column="0" Text="GPU Upload Heap / ReBAR" VerticalAlignment="Center" Margin="0,0,12,14"/>
-                        <CheckBox Grid.Row="2" Grid.Column="1"
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="GPU Upload Heap / ReBAR" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <CheckBox Grid.Row="1" Grid.Column="1"
                                   IsChecked="{Binding GpuUploadHeap}"
                                   Content="Enabled"
                                   VerticalAlignment="Center"
                                   Margin="0,0,0,14"/>
 
-                        <TextBlock Grid.Row="3" Grid.Column="0" Text="In-Place Heap" VerticalAlignment="Center" Margin="0,0,12,14"/>
-                        <ComboBox Grid.Row="3" Grid.Column="1"
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="In-Place Heap" VerticalAlignment="Center" Margin="0,0,12,14"/>
+                        <ComboBox Grid.Row="2" Grid.Column="1"
                                   ItemsSource="{Binding InPlaceHeapOptions}"
                                   DisplayMemberPath="Label"
                                   SelectedValuePath="Value"
@@ -194,24 +179,6 @@
                                   HorizontalAlignment="Left"
                                   Margin="0,0,0,14"/>
 
-                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Shader Prewarm" VerticalAlignment="Center" Margin="0,0,12,14"/>
-                        <CheckBox Grid.Row="4" Grid.Column="1"
-                                  IsChecked="{Binding ShaderPrewarm}"
-                                  Content="Precompile before launch"
-                                  VerticalAlignment="Center"
-                                  Margin="0,0,0,14"/>
-
-                        <TextBlock Grid.Row="5" Grid.Column="0" Text="Lazy Translated PSO" VerticalAlignment="Center" Margin="0,0,12,6"/>
-                        <CheckBox Grid.Row="5" Grid.Column="1"
-                                  IsChecked="{Binding LazyTranslatedPso}"
-                                  Content="Async on cold miss"
-                                  VerticalAlignment="Center"
-                                  Margin="0,0,0,6"/>
-
-                        <TextBlock Grid.Row="6" Grid.Column="0" Text="Menu PSO Prewarm" VerticalAlignment="Center" Margin="0,0,12,6"/>
-                        <ComboBox Grid.Row="6" Grid.Column="1" ItemsSource="{Binding MenuPrewarmOptions}"
-                                  DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding MenuPrewarmMode}"
-                                  Width="260" HorizontalAlignment="Left" Margin="0,0,0,6"/>
                     </Grid>
                 </ScrollViewer>
             </TabItem>
@@ -278,38 +245,8 @@
             </TabItem>
         </TabControl>
 
-        <!-- Shader Precompilation Progress -->
-        <Border Grid.Row="2"
-                Margin="0,0,0,10"
-                Padding="10,8"
-                CornerRadius="4"
-                BorderThickness="1"
-                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
-            <Border.Style>
-                <Style TargetType="Border">
-                    <Setter Property="Visibility" Value="Collapsed"/>
-                    <Style.Triggers>
-                        <DataTrigger Binding="{Binding IsPrecompileBarVisible}" Value="True">
-                            <Setter Property="Visibility" Value="Visible"/>
-                        </DataTrigger>
-                    </Style.Triggers>
-                </Style>
-            </Border.Style>
-            <StackPanel>
-                <TextBlock Text="{Binding PrecompileStatusText}"
-                           FontSize="12"
-                           Margin="0,0,0,6"/>
-                <ProgressBar Height="8"
-                             Minimum="0"
-                             Maximum="100"
-                             Value="{Binding PrecompileProgressPercent, Mode=OneWay}"
-                             IsIndeterminate="{Binding IsPrecompileIndeterminate}"/>
-            </StackPanel>
-        </Border>
-
         <!-- Collapsible Console Log -->
-        <Expander Grid.Row="3"
+        <Expander Grid.Row="2"
                   Header="Console Output"
                   IsExpanded="{Binding IsConsoleExpanded}"
                   Margin="0,0,0,12">
@@ -338,7 +275,7 @@
         </Expander>
 
         <!-- Action Bar -->
-        <Grid Grid.Row="4">
+        <Grid Grid.Row="3">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
@@ -350,10 +287,6 @@
                         Command="{Binding LaunchCommand}"
                         Style="{DynamicResource AccentButtonStyle}"
                         MinWidth="112"
-                        Margin="0,0,8,0"/>
-                <Button Content="Precompile Shaders"
-                        Command="{Binding PrecompileCommand}"
-                        MinWidth="142"
                         Margin="0,0,8,0"/>
                 <Button Content="Stop"
                         Command="{Binding StopCommand}"

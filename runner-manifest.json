@@ -9,17 +9,6 @@
     "console_profile": "XSS",
     "out_root": "runner/build"
   },
-  "shaders": {
-    "raw_views_base": 500000,
-    "half_views": true,
-    "auto_link_mesh_suffix": true,
-    "inputs": [
-      "shaders.rpf",
-      "game_scarlett_master.exe",
-      "XboxBvhBuilder.dll",
-      "amd_fidelityfx_upscaler_xbox.dll"
-    ]
-  },
   "mapped": {
     "game_root": "../..",
     "layout_glob": "layout_*_xs.xml",
@@ -37,9 +26,7 @@
     "package_id": "VICEBOX_BASE_PKG",
     "title_hooks_dll": "title_hooks/build/vicebox_title_hooks.dll",
     "config_ini": "config/pc_compat_settings.ini",
-    "default_shader_pack": "cache/translated_shaders_rtx4070/shaders_rtx4070.pcshp",
-    "fallback_shader_pack_name": "shaders_rtx4070.pcshp",
-    "default_pso_cache_dir": "cache/translated_shaders_rtx4070",
+    "default_pso_cache_dir": "cache/native_pso",
     "default_bcpack_cache_dir": "cache/bcpack_v3",
     "work_dir": "runner/work",
     "work_override_root": "runner/build",

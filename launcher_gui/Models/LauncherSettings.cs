@@ -11,14 +11,10 @@ public sealed class LauncherSettings
     public bool OverlayEnabled { get; set; } = true;
     public bool VSyncEnabled { get; set; } = false;
 
-    // Shader cache, PSO compilation, and D3D12 heap settings.
-    public string TranslatedShaderPack { get; set; } = string.Empty;
+    // Native pipeline cache and D3D12 heap settings.
     public string PsoCacheDir { get; set; } = string.Empty;
-    public bool ShaderPrewarm { get; set; } = true;
-    public string MenuPrewarmMode { get; set; } = "Auto";
     public bool GpuUploadHeap { get; set; } = true;
     public string InPlaceHeap { get; set; } = "auto";
-    public bool LazyTranslatedPso { get; set; } = true;
 
     // Runner diagnostics, timeout (capped at 600s by boxpcxs-runner/mapped/launch_mapped.ps1), and scripted input.
     public bool NoDebugger { get; set; } = true;
