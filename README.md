@@ -43,7 +43,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 ## Launch and playtest
 
-The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. An XSX launch with upscaling off reached the title entry point. The integrated translator created 11 of 2,689 compute PSOs. A separate diagnostic run created two graphics PSOs. In the 40-second release run, the first `DispatchX(5,5,33)` had no bound compute PSO. There were 13,527 failed command-list closes and zero 3D frames. Check `scene3d_presented`, actual GPU submissions and `telemetry.txt.close_fail.txt` before reporting FPS. Local evidence is in `runner/build/xsx_20261214/{gfx-linked,release-linked}/`.
+The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. XSX testing uses upscaling off and a fresh native library. Check `scene3d_presented`, actual GPU submissions and `telemetry.txt.close_fail.txt` before reporting FPS.
+
+The 2026-12-14 diagnostic run in `runner/build/xsx_20261214/surface-next/` created 55 of 2,689 compute PSOs. The color lookup, curve bake, decoration copy and dilation programs reached binding. The recorder logged 15,696 native dispatches with zero failed closes, zero graphics draws and zero 3D frames. The title read a null PSO at RVA `0x248C30D` before calling the command-list entry. The load at `0x248C2D9` reads the pointer from `R13 + 0x120`. Matching that field to the output address of `CreateComputePipelineStateX` identifies `CS_Texture2DMipmap4_RGBA` (`28e627a30d282d75fe180e8018b02d6c`, unsupported). The same instruction serves many pipelines. Match each failure inside its own process. Another known unsupported program, `CS_Prop_BatchCull`, uses two descriptor tables and a root CBV at the later binding site `0x248C700`.
 
 Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
 BCPack results. Keep `data.bin` and `index.bin` together when relocating an
