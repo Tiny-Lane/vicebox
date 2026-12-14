@@ -4,7 +4,7 @@
 
 ## Activation Lifecycle
 
-1. `../boxpcxs-runner/mapped/launch_mapped.ps1` (driven by `runner-manifest.json`) sets `PC_COMPAT_TITLE_HOOKS_DLL=<repo>\title_hooks\build\vicebox_title_hooks.dll`, `PC_COMPAT_PACKAGE_ID=VICEBOX_BASE_PKG`, and canonical upscaler overrides (`PC_COMPAT_UPSCALER_MODE`, `PC_COMPAT_UPSCALER_QUALITY`).
+1. `../boxpcxs/tools/runner/mapped/launch_mapped.ps1` (driven by `runner-manifest.json`) sets `PC_COMPAT_TITLE_HOOKS_DLL=<repo>\title_hooks\build\vicebox_title_hooks.dll`, `PC_COMPAT_PACKAGE_ID=VICEBOX_BASE_PKG`, and canonical upscaler overrides (`PC_COMPAT_UPSCALER_MODE`, `PC_COMPAT_UPSCALER_QUALITY`).
 2. On the first non-`DllMain` allocation/query into `xmem.dll`, `boxpcxs` calls `BoxPcXsLoadTitleHooksFromEnv()` (avoiding Windows loader-lock deadlocks).
 3. `xmem.dll` invokes `installCpuIsaPatches` and `installXMemProbes`, and registers the `ffx` hook table via `amd_fidelityfx_loader_xbox.dll!PcCompatFfxRegisterTitleHooks` when loaded; `d3d12_xs.dll` queries `queryStreamingPageGlobals` for streaming-page classification.
 4. Hooks resolve the active title image through `boxpcxs/common/runtime_context.h` (supporting both standalone and `boxpcxs-host.exe` launches) and validate PE bounds and SHA-256 / byte fingerprints before modifying executable pages, failing closed on mismatched builds.
