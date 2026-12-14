@@ -49,7 +49,9 @@ The last captured cold XSX diagnostic in `runner/build/xsx_20261214/layer-live/`
 
 Two inlined GDKX bind sites at `0x248C30D` and `0x248C700` load the field at `R13 + 0x120` into RDX before reading two cache blocks at offsets 0x10 and 0x20. Match the field address to the creation output **in the same process**. A fault RVA alone does not identify a shader.
 
-In that process `0x248C30D` read the slot at `0xD150C7010`. Its sole creation record was `0e505345`, rejected during binding with `0x887A0004` and a null PSO. The program now compiles offline. Verify actual PSO creation, the indirect SRV/UAV bindings and a nonempty 3D draw in the next integration run. Two related indirect programs still need a proven bound for M0-relative VGPR reads.
+In that process `0x248C30D` read the slot at `0xD150C7010`. Its sole creation record was `0e505345`, rejected during binding with `0x887A0004` and a null PSO. Replaying its captured bytecode and root signature now returns a live PSO through both Scarlett creation entry points. This replay ends before descriptor binding and dispatch. Check the indirect SRV/UAV bindings and a nonempty 3D draw during integration.
+
+Two indirect programs, `0d935a64` and `f99763e5`, still return `0x887A0004`. Their loop count comes from byte 452 of a 456-byte structured SRV element at `t77, space1`. The first two loops use `v[43 + M0]` before defining `v67` in the 68-register file. A count of 25 reaches that register. The preceding transpose of twelve float4 values does not establish a bound on the loaded count.
 
 Use the existing captures to check all compute programs before launching again.
 
