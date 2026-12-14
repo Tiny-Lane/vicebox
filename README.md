@@ -63,11 +63,11 @@ capture separate from the older 2,689-request run. Check offline inputs,
 the deployed module hashes and the actual loaded modules before comparing
 a new run with either capture.
 
-With the deployed translator `533370E548D1`, 512 of those 599 inputs
-compile offline. The 77 recovered requests represent 74 distinct inputs.
-All 74 created real PSOs through the extended and standard device calls
-in `runner/build/xsx_20261214/bin-replay/results.log`. The remaining
-87 requests include 33 binding rejections. Pipeline replay does not
+With the deployed translator `7B1045F0CDFA`, 523 of those 599 requests
+compile offline. The 88 recovered requests represent 85 distinct inputs.
+All 85 created real PSOs through the extended and standard device calls
+in `runner/build/xsx_20261214/reach-replay/results.log`. The remaining
+76 requests include 29 binding rejections. Pipeline replay does not
 exercise title descriptor leases, indirect execution or frame output.
 Keep the compilation results in `pipeline/parallel/verified.tsv` separate
 from the earlier process telemetry.
