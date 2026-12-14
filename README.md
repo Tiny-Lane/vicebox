@@ -45,15 +45,32 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. XSX testing uses upscaling off and a fresh native library. Check `scene3d_presented`, actual GPU submissions and `telemetry.txt.close_fail.txt` before reporting FPS.
 
-The last captured cold XSX diagnostic in `runner/build/xsx_20261214/layer-live/` created 421 of 2,689 compute PSOs. It recorded 9,331 native compute dispatches, no draws, no indirect work and zero 3D frames. Present counts alone cannot measure rendered FPS. This capture predates the current offline compiler changes.
+The earlier cold XSX diagnostic in `runner/build/xsx_20261214/layer-live/` created 421 of 2,689 compute PSOs. It recorded 9,331 native compute dispatches, no draws, no indirect work and zero 3D frames. Present counts alone cannot measure rendered FPS. This capture predates the current offline compiler changes.
 
 Two inlined GDKX bind sites at `0x248C30D` and `0x248C700` load the field at `R13 + 0x120` into RDX before reading two cache blocks at offsets 0x10 and 0x20. Match the field address to the creation output **in the same process**. A fault RVA alone does not identify a shader.
 
 In that process `0x248C30D` read the slot at `0xD150C7010`. Its sole creation record was `0e505345`, rejected during binding with `0x887A0004` and a null PSO. Replaying its captured bytecode and root signature now returns a live PSO through both Scarlett creation entry points. This replay ends before descriptor binding and dispatch. Check the indirect SRV/UAV bindings and a nonempty 3D draw during integration.
 
-Two indirect programs, `0d935a64` and `f99763e5`, still return `0x887A0004`. Their loop count comes from byte 452 of a 456-byte structured SRV element at `t77, space1`. The first two loops use `v[43 + M0]` before defining `v67` in the 68-register file. A count of 25 reaches that register. The preceding transpose of twelve float4 values does not establish a bound on the loaded count.
+The captured indirect programs `0d935a64` and `f99763e5` now create valid PSOs through both entry points. Their runtime bounds still require GPU validation. Their loop count comes from byte 452 of a 456-byte structured SRV element at `t77, space1`. The first two loops use `v[43 + M0]` before defining `v67` in the 68-register file. A count of 25 reaches that register. The preceding transpose of twelve float4 values does not establish a bound on the loaded count.
 
-Use the existing captures to check all compute programs before launching again.
+The subsequent XSX capture in `runner/build/xsx_20261214/cverify-live/`
+used the earlier runtime DLL with SHA-256 prefix `CCB17D9392CC`.
+It finished 599 compute PSO requests, including 164 rejections. It
+recorded 27,253 direct graphics operations, zero compute dispatches and
+zero indirect operations. The capture timed out with zero 3D frames.
+The debug layer also reported invalid PSO topology (#673). Keep this
+capture separate from the older 2,689-request run. Check offline inputs,
+the deployed module hashes and the actual loaded modules before comparing
+a new run with either capture.
+
+With the deployed translator `533370E548D1`, 512 of those 599 inputs
+compile offline. The 77 recovered requests represent 74 distinct inputs.
+All 74 created real PSOs through the extended and standard device calls
+in `runner/build/xsx_20261214/bin-replay/results.log`. The remaining
+87 requests include 33 binding rejections. Pipeline replay does not
+exercise title descriptor leases, indirect execution or frame output.
+Keep the compilation results in `pipeline/parallel/verified.tsv` separate
+from the earlier process telemetry.
 
 ```powershell
 $run = 'runner/build/xsx_20261214'
