@@ -14,6 +14,17 @@ void __cdecl InstallTitleXMemAndRuntimeHooks(
     vicebox_hooks::InstallTitleFpsUnlockHook(mainExe, host);
 }
 
+// Only this provider knows which guest programs produce root-0 BVH headers.
+uint32_t __cdecl BvhHeaderBytes(const uint8_t shaderId[16]) noexcept
+{
+    constexpr uint8_t construct[] = {0x91, 0xCC, 0xA6, 0x4E, 0x97, 0x2B, 0xA7, 0xB9, 0xEB, 0x12, 0x6E, 0x12, 0xF3, 0x80, 0x66, 0xDC};
+    constexpr uint8_t constructPt[] = {0xA7, 0xC7, 0xC9, 0xF8, 0xFD, 0xD4, 0x7D, 0x2B, 0x05, 0x21, 0x08, 0xF0, 0x8F, 0x19, 0xA9, 0xD0};
+    if (!shaderId) return 0;
+    if (std::memcmp(shaderId, construct, sizeof(construct)) == 0) return 64;
+    if (std::memcmp(shaderId, constructPt, sizeof(constructPt)) == 0) return 128;
+    return 0;
+}
+
 const BoxPcXsTitleHooksV1 g_viceboxTitleHooks = {
     kBoxPcXsTitleHooksAbiVersion,
     static_cast<uint32_t>(sizeof(BoxPcXsTitleHooksV1)),
@@ -23,6 +34,7 @@ const BoxPcXsTitleHooksV1 g_viceboxTitleHooks = {
     vicebox_hooks::GetTitleFfxHooksV1(),
     &vicebox_hooks::QueryTitleStreamingPageGlobals,
     &vicebox_hooks::ReserveTitleDisplayMemory,
+    &BvhHeaderBytes,
 };
 
 } // namespace

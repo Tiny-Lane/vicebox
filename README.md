@@ -9,7 +9,7 @@ The original title directory (`game_scarlett_master.exe` v1.0.2.1, `layout_*_xs.
 | Directory / File | Output / Role |
 | --- | --- |
 | `runner-manifest.json` | Declarative Americas v1.0.2.1 launch, mapped-package, and passive playtest configuration consumed by `boxpcxs/tools/runner` |
-| `title_hooks/` | `vicebox_title_hooks.dll` implementing `BoxPcXsTitleHooksV1` for `game_scarlett_master.exe` v1.0.2.1 (CPU ISA hot-patches, FSR/RT-pool hooks, streaming-page globals, display memory reservation, opt-in XMem audit probe) |
+| `title_hooks/` | `vicebox_title_hooks.dll` implementing `BoxPcXsTitleHooksV1` for `game_scarlett_master.exe` v1.0.2.1 (CPU ISA hot-patches, FSR/RT-pool hooks, streaming-page globals, root-0 BVH header metadata, display memory reservation, opt-in XMem audit probe) |
 | `config/` | Runtime settings template (`pc_compat_settings.ini`) and input scenario schedules (`scenarios/opening_and_gameplay.json`) |
 | `tools/Resolve-BoxPcXsRoot.ps1` | Resolves generic compatibility layer root (`$env:BOXPCXS_ROOT` -> `..\boxpcxs`) |
 | `tools/Resolve-BoxPcXsRunnerRoot.ps1` | Resolves generic runner framework root (`$env:BOXPCXS_RUNNER_ROOT` -> `..\boxpcxs\tools\runner`) |
