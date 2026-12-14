@@ -49,7 +49,7 @@ The trap at title RVA `0x23CF683` with bytes `C7 04 25 00 00 00 00 21 D4 8B 4D` 
 
 The captured indirect programs `0d935a64` and `f99763e5` now create valid PSOs through both entry points. Their runtime bounds still require GPU validation. Their loop count comes from byte 452 of a 456-byte structured SRV element at `t77, space1`. The first two loops use `v[43 + M0]` before defining `v67` in the 68-register file. A count of 25 reaches that register. The preceding transpose of twelve float4 values does not establish a bound on the loaded count.
 
-Offline coverage uses 2,689 Compute captures plus the graphics capture set. Compare the generated source and compiler mode before reusing verified DXIL results. The corpus has no separate AS records. Use the linked AS/MS readback for payload and primitive output. Static binding success and successful PSO creation each require separate validation against the live descriptor leases.
+Offline coverage counts all 2,689 Compute creations in capture order. They contain 2,680 shader keys. Two repeated keys occur with different serialized roots, so validate bindings for every creation before comparing generated source and compiler mode for DXIL reuse. The graphics capture has 8,522 PS, 1,165 VS and 6,685 MS records. It has no standalone AS records. Use linked AS/MS readback for payload and primitive output. Count stage availability in the pipeline capture separately from PSO creation and descriptor checks at submission.
 
 ```powershell
 $run = 'runner/build/xsx_20261214'
