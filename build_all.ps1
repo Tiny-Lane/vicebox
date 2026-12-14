@@ -35,13 +35,13 @@ if ($VsInstallPath) { $diagArgs.VsInstallPath = $VsInstallPath }
 if ($LASTEXITCODE -ne 0) { throw "boxpcxs-runner diag build failed ($LASTEXITCODE)." }
 
 if (-not $SkipLauncher) {
-    Write-Host '--- [3/3] Building launcher_gui (PcCompatLauncher.exe) ---'
+    Write-Host '--- [3/3] Building launcher (PcCompatLauncher.exe) ---'
     $guiArgs = @{}
     if ($Clean) { $guiArgs.Clean = $true }
-    & (Join-Path $repoRoot 'launcher_gui\build.ps1') @guiArgs
-    if ($LASTEXITCODE -ne 0) { throw "launcher_gui build failed ($LASTEXITCODE)." }
+    & (Join-Path $compatRoot 'tools\launcher\build.ps1') @guiArgs
+    if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)." }
 } else {
-    Write-Host '--- [3/3] Skipping launcher_gui (-SkipLauncher) ---'
+    Write-Host '--- [3/3] Skipping launcher (-SkipLauncher) ---'
 }
 
 Write-Host '=== vicebox build_all complete ==='
