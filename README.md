@@ -45,16 +45,21 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -SkipLauncher -Job
 
 The launcher and CLI use `runner-manifest.json`. Native pipeline libraries live in `cache/native_pso/`. XSX testing uses upscaling off and a fresh native library. Check `scene3d_presented`, actual GPU submissions and `telemetry.txt.close_fail.txt` before reporting FPS.
 
-The XSX diagnostic run in `runner/build/xsx_20261214/indexed-bind/` used a fresh pipeline directory and the D3D12 debug layer. It created 101 of 2,689 compute PSOs, up from 87 in `bind-map/`. The latest completed telemetry interval recorded 10,841 native compute dispatches, no draws, no indirect work and no 3D frames. The 18,658 presents cannot be used as a 3D benchmark. Always check the separate failure file. For example, `gather-sparse/` recorded two failed closes after its final periodic snapshot.
+The last captured cold XSX diagnostic in `runner/build/xsx_20261214/layer-live/` created 421 of 2,689 compute PSOs. It recorded 9,331 native compute dispatches, no draws, no indirect work and zero 3D frames. Present counts alone cannot measure rendered FPS. This capture predates the current offline compiler changes.
 
-Two inlined GDKX bind sites can fault before the command list sees the PSO. Both load the output field at `R13 + 0x120` into RDX, then read the two cache blocks at offsets 0x10 and 0x20. Match the output address within each process to identify the program. A fault RVA alone does not identify a shader.
+Two inlined GDKX bind sites at `0x248C30D` and `0x248C700` load the field at `R13 + 0x120` into RDX before reading two cache blocks at offsets 0x10 and 0x20. Match the field address to the creation output **in the same process**. A fault RVA alone does not identify a shader.
 
-| Run | First fault RVA | Matching PSO output | Translation boundary |
-| --- | --- | --- | --- |
-| `indexed-bind` | `0x248C30D` | `0xD109E3A60` | `CS_DefragHeap_ProcessFreeRequests` (`85d895d5`) uses 12 KiB LDS, 1,024 threads, barriers and loops. |
-| `bind-map` | `0x248C700` | `0xD0A117F20` | `CS_Prop_BatchCull` (`ecbd5adb`) uses two descriptor tables and a DWORD at b500. Word 59 loads a descriptor with a dynamic resource heap offset. |
+In that process `0x248C30D` read the slot at `0xD150C7010`. Its sole creation record was `0e505345`, rejected during binding with `0x887A0004` and a null PSO. The program now compiles offline. Verify actual PSO creation, the indirect SRV/UAV bindings and a nonempty 3D draw in the next integration run. Two related indirect programs still need a proven bound for M0-relative VGPR reads.
 
-Both creations returned `DXGI_ERROR_UNSUPPORTED` and null. `CS_Emit_AppendClearCountBuffer` (`f5cf727e`) created and bound successfully in `indexed-bind`.
+Use the existing captures to check all compute programs before launching again.
+
+```powershell
+$run = 'runner/build/xsx_20261214'
+python tools/diag/compute_bind.py "$run/layer-live/report.txt"
+python tools/diag/compute_layout.py "$run/input-sample/telemetry.txt.inputs"
+```
+
+The layout check compares the title's PRIV records with FSSM, PSV0 and RTS0. All 2,689 records agree on physical root parameters and flags, while only 77 have identical logical keys. Keep title-private parsing here. Measure compiler coverage and live descriptor acceptance independently.
 
 Mapped launches and playtests use ViceBox's `cache/bcpack_v3/` for persistent
 BCPack results. Keep `data.bin` and `index.bin` together when relocating an
