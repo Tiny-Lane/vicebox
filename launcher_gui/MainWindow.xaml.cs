@@ -16,6 +16,14 @@ public partial class MainWindow : Window
         DataContext = _viewModel;
     }
 
+    private void OnGamesMouseDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (_viewModel.LaunchCommand.CanExecute(null))
+        {
+            _viewModel.LaunchCommand.Execute(null);
+        }
+    }
+
     private void OnConsoleTextChanged(object sender, TextChangedEventArgs e)
     {
         if (sender is TextBox box)

@@ -13,6 +13,12 @@ public sealed class WorkspacePaths
     // Sibling generic boxpcxs-runner framework root (BOXPCXS_RUNNER_ROOT or ../boxpcxs-runner).
     public string BoxPcXsRunnerRoot { get; }
     public string IniPath { get; }
+    // Game library JSON, stored beside IniPath under the existing config convention.
+    public string GameLibraryPath { get; }
+    // Base manifest identity used to seed the library on first run (legacy single-game config).
+    public string ManifestDisplayName { get; }
+    public string ManifestGameRoot { get; }
+    public string? ManifestPackageId { get; }
     public string RunnerManifestPath { get; }
     public string LaunchScriptPath { get; }
     public string PlaySessionsDir { get; }
@@ -38,6 +44,13 @@ public sealed class WorkspacePaths
         IniPath = !string.IsNullOrWhiteSpace(envConfig) ? Path.GetFullPath(envConfig)
             : !string.IsNullOrWhiteSpace(envRuntimeRoot) ? Path.GetFullPath(Path.Combine(envRuntimeRoot, "config", "pc_compat_settings.ini"))
             : ResolvePath(ManifestString(mapped, "config_ini", "config/pc_compat_settings.ini"));
+        string configDir = Path.GetDirectoryName(IniPath) ?? Path.Combine(CompatRoot, "config");
+        GameLibraryPath = Path.Combine(configDir, "game_library.json");
+        ManifestDisplayName = ManifestString(root, "name");
+        string manifestGameRoot = ManifestString(mapped, "game_root");
+        ManifestGameRoot = string.IsNullOrWhiteSpace(manifestGameRoot) ? string.Empty : ResolvePath(manifestGameRoot);
+        string manifestPackageId = ManifestString(mapped, "package_id");
+        ManifestPackageId = string.IsNullOrWhiteSpace(manifestPackageId) ? null : manifestPackageId.Trim();
 
         string? envBoxRoot = Environment.GetEnvironmentVariable("BOXPCXS_ROOT");
         string siblingRoot = Path.Combine(projectRoot, "boxpcxs");

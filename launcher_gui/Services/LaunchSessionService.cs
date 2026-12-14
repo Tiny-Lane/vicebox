@@ -1,6 +1,10 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using PcCompatLauncher.Models;
 
 namespace PcCompatLauncher.Services;
 
@@ -28,12 +32,20 @@ public sealed class LaunchSessionService : IDisposable
         _paths = paths;
     }
 
-    public void Start()
+    public void Start(GameLibraryEntry entry)
     {
         if (!File.Exists(_paths.LaunchScriptPath))
         {
             throw new FileNotFoundException("BoxPCXS runner launch script not found.", _paths.LaunchScriptPath);
         }
+
+        string normalizedDirectory = GameLibraryStore.NormalizeDirectory(entry.Directory);
+        if (!Directory.Exists(normalizedDirectory))
+        {
+            throw new DirectoryNotFoundException($"Game directory does not exist: {normalizedDirectory}");
+        }
+
+        string manifestPath = ResolveManifestPath(entry, normalizedDirectory);
 
         ProcessStartInfo psi = new()
         {
@@ -54,15 +66,103 @@ public sealed class LaunchSessionService : IDisposable
         psi.ArgumentList.Add("-File");
         psi.ArgumentList.Add(_paths.LaunchScriptPath);
         psi.ArgumentList.Add("-Manifest");
-        psi.ArgumentList.Add(_paths.RunnerManifestPath);
+        psi.ArgumentList.Add(manifestPath);
         psi.ArgumentList.Add("-Playable");
         psi.ArgumentList.Add("-StopEvent");
         psi.ArgumentList.Add(stopEventName);
         psi.Environment["PC_COMPAT_CONFIG_PATH"] = _paths.IniPath;
+        if (!string.IsNullOrWhiteSpace(entry.PackageId))
+        {
+            psi.Environment["PC_COMPAT_PACKAGE_ID"] = entry.PackageId.Trim();
+        }
+        else
+        {
+            // Let the manifest package_id default apply instead of an inherited value.
+            psi.Environment.Remove("PC_COMPAT_PACKAGE_ID");
+        }
 
         // Runner owns stage cleanup and waits for diagnostics to reap the title.
         var stop = new EventWaitHandle(false, EventResetMode.ManualReset, stopEventName);
         StartProcessInternal(psi, stop);
+    }
+
+    // The runner has no game-root/package parameter, so the selected entry is
+    // written into a derived manifest and passed through the existing -Manifest argument.
+    private string ResolveManifestPath(GameLibraryEntry entry, string normalizedDirectory)
+    {
+        string ownManifestPath = Path.Combine(normalizedDirectory, "runner-manifest.json");
+        bool useOwnManifest = File.Exists(ownManifestPath);
+        string templatePath = useOwnManifest ? ownManifestPath : _paths.RunnerManifestPath;
+        string templateDir = Path.GetDirectoryName(Path.GetFullPath(templatePath)) ?? normalizedDirectory;
+
+        JsonObject root = JsonNode.Parse(File.ReadAllText(templatePath)) as JsonObject
+            ?? throw new InvalidDataException($"Runner manifest is not a JSON object: {templatePath}");
+        JsonObject mapped = root["mapped"] as JsonObject
+            ?? throw new InvalidDataException($"Runner manifest requires a 'mapped' object: {templatePath}");
+
+        if (root["runtime"] is JsonObject runtime)
+        {
+            Absolutize(runtime, "default_runtime_bin", templateDir);
+        }
+
+        foreach (string key in new[]
+        {
+            "title_hooks_dll", "default_pso_cache_dir", "default_bcpack_cache_dir",
+            "work_dir", "work_override_root", "report_dir", "play_sessions_dir"
+        })
+        {
+            Absolutize(mapped, key, templateDir);
+        }
+
+        if (root["defaults"] is JsonObject defaults)
+        {
+            Absolutize(defaults, "out_root", templateDir);
+        }
+
+        if (root["passive"] is JsonObject passive)
+        {
+            Absolutize(passive, "scenario", templateDir);
+        }
+
+        mapped["game_root"] = normalizedDirectory;
+        // Global settings apply to every game; the runner env var enforces the same ini.
+        mapped["config_ini"] = _paths.IniPath;
+        if (!string.IsNullOrWhiteSpace(entry.PackageId))
+        {
+            mapped["package_id"] = entry.PackageId.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(entry.DisplayName))
+        {
+            root["name"] = entry.DisplayName.Trim();
+        }
+
+        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedDirectory.ToLowerInvariant())));
+        string outputDir = Path.Combine(_paths.RunnerBuildDir, "launcher_manifests");
+        string outputPath = Path.Combine(outputDir, hash + ".json");
+        string content = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        Directory.CreateDirectory(outputDir);
+        string tmpPath = $"{outputPath}.tmp.{Environment.ProcessId}.{Environment.TickCount64}";
+        try
+        {
+            File.WriteAllText(tmpPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmpPath, outputPath, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(tmpPath);
+        }
+
+        return outputPath;
+    }
+
+    private static void Absolutize(JsonObject obj, string key, string templateDir)
+    {
+        if (obj[key] is JsonValue value && value.TryGetValue<string>(out string? path) &&
+            !string.IsNullOrWhiteSpace(path) && !Path.IsPathRooted(path))
+        {
+            obj[key] = Path.GetFullPath(Path.Combine(templateDir, path));
+        }
     }
 
     private void StartProcessInternal(ProcessStartInfo psi, EventWaitHandle stop)
